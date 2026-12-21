@@ -9,6 +9,7 @@ Les éléments déjà postés sont mémorisés dans state.json.
 import hashlib
 import re
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import json
 import os
 import sys
@@ -20,7 +21,7 @@ from playwright.sync_api import sync_playwright
 
 # ======================= RÉGLAGES =======================
 SITE = "https://sunagitsunedt.com"
-BOT_NAME = "NT Mouss"
+BOT_NAME = "Sunagitsune DT"
 
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
@@ -37,6 +38,8 @@ SKIP_NEWS_CATEGORIES: set[str] = set()
 # ========================================================
 
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
+# Salon "bannières en cours" (un webhook à part) : le bot y poste les bannières et supprime celles qui sont finies
+WEBHOOK_BANNIERES = os.environ.get("DISCORD_WEBHOOK_BANNIERES", "")
 TEST_MODE = os.environ.get("TEST_MODE", "").lower() == "true"
 STATE_FILE = Path(__file__).with_name("state.json")
 KEEP_IDS = 1000
@@ -221,7 +224,7 @@ def event_embed(ev):
     return e
 
 
-def post_one(embed, pngs=None, thumb=None) -> bool:
+def post_one(embed, pngs=None, thumb=None, webhook=None):
     """Envoie une carte sur Discord. pngs = une capture ou une liste de captures (max 10).
     thumb = petite image affichée en haut à droite de la carte."""
     if isinstance(pngs, bytes):
@@ -245,9 +248,9 @@ def post_one(embed, pngs=None, thumb=None) -> bool:
             files = {"payload_json": (None, json.dumps(payload), "application/json")}
             for k, (name, p) in enumerate(uploads):
                 files[f"files[{k}]"] = (name, p, "image/jpeg" if name.endswith(".jpg") else "image/png")
-            r = requests.post(WEBHOOK, timeout=90, files=files)
+            r = requests.post((webhook or WEBHOOK) + "?wait=true", timeout=90, files=files)
         else:
-            r = requests.post(WEBHOOK, json=payload, timeout=30)
+            r = requests.post((webhook or WEBHOOK) + "?wait=true", json=payload, timeout=30)
         if r.status_code == 429:
             time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
             continue
@@ -255,7 +258,25 @@ def post_one(embed, pngs=None, thumb=None) -> bool:
             print(f"  Erreur Discord {r.status_code} : {r.text[:300]}")
             return False
         time.sleep(1)
-        return True
+        try:
+            return r.json().get("id") or True  # identifiant du message posté
+        except ValueError:
+            return True
+    return False
+
+
+def delete_message(webhook, message_id) -> bool:
+    """Supprime un message posté par ce webhook. True si supprimé (ou déjà disparu)."""
+    for _ in range(5):
+        r = requests.delete(f"{webhook}/messages/{message_id}", timeout=30)
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+            continue
+        if r.status_code in (200, 204, 404):  # 404 : déjà supprimé à la main
+            time.sleep(1)
+            return True
+        print(f"  Suppression impossible {r.status_code} : {r.text[:200]}")
+        return False
     return False
 
 
@@ -518,6 +539,164 @@ def rate_up(page, idx):
         return None, None, []
 
 
+TRANSFERS_JS = r"""
+() => [...document.querySelectorAll('main article')].map(a => {
+  const link = a.querySelector('a[href*="TransferDetails"]');
+  if (!link) return null;
+  const id = (link.href.match(/id=([^&]+)/) || [])[1];
+  const ps = [...a.querySelectorAll('p')].map(p => p.textContent.trim());
+  const dates = ps.filter(t => /^[A-Z][a-z]{2} \d{1,2}, \d{4}$/.test(t));
+  const times = ps.filter(t => /^\d{1,2}:\d{2}\s?[AP]M$/i.test(t));
+  const kind = ((a.innerText || '').match(/\b(Paid|Free|Payant|Gratuit)\b/i) || [''])[0];
+  return {id, url: link.href, kind,
+          start: dates[0] && times[0] ? dates[0] + ' ' + times[0] : '',
+          end: dates[1] && times[1] ? dates[1] + ' ' + times[1] : ''};
+}).filter(b => b && b.id)
+"""
+
+FEATURED_JS = r"""
+() => {
+  const main = document.querySelector('main');
+  // la bannière : la plus grande image en haut de la page
+  const imgs = [...main.querySelectorAll('img')].filter(i => i.src && i.src.startsWith('http'));
+  imgs.sort((x, y) => (y.naturalWidth * y.naturalHeight) - (x.naturalWidth * x.naturalHeight));
+  const banner = imgs[0] ? imgs[0].src : null;
+  // le bloc "Joueurs en vedette" (titre + cartes) : on les regroupe pour la photo
+  const h2 = [...main.querySelectorAll('h2')].find(h => /featured|vedette/i.test(h.textContent));
+  const players = [];
+  if (h2 && h2.nextElementSibling) {
+    const grid = h2.nextElementSibling;
+    for (const item of grid.children) {
+      const a = item.querySelector('a[href*="UnitDetails"]');
+      if (!a) continue;
+      const name = ([...a.querySelectorAll('p')].map(p => p.textContent.trim()).filter(Boolean)[0]) || '';
+      const rate = ((item.innerText || '').match(/\d+(?:[.,]\d+)?\s?%/) || [''])[0];
+      players.push({name, rate});
+    }
+    const wrap = document.createElement('div');
+    wrap.setAttribute('data-relay-featured', '1');
+    wrap.style.paddingBottom = '16px';
+    h2.parentNode.insertBefore(wrap, h2);
+    wrap.appendChild(h2);
+    wrap.appendChild(grid);
+  }
+  return {banner, players};
+}
+"""
+
+PARIS = ZoneInfo("Europe/Paris")
+
+
+def to_unix(text):
+    """'Dec 21, 2026 08:00 AM' (heure de Paris, comme le navigateur du bot) -> timestamp"""
+    try:
+        return int(datetime.strptime(text, "%b %d, %Y %I:%M %p").replace(tzinfo=PARIS).timestamp())
+    except (ValueError, TypeError):
+        return None
+
+
+def banner_post(ctx, b):
+    """Ouvre la page de la bannière : image de la bannière + bloc des joueurs en vedette (en français)."""
+    page = ctx.new_page()
+    try:
+        page.goto(b["url"], wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector("main h2", timeout=60000)
+        page.wait_for_timeout(3000)
+        to_display_lang(page)
+        info = page.evaluate(FEATURED_JS)
+        pngs = []
+        if info.get("banner"):
+            try:
+                r = ctx.request.get(info["banner"], timeout=30000)
+                if r.ok:
+                    pngs.append(r.body())
+            except Exception:
+                pass
+        shot = snapshot(page, page.locator('[data-relay-featured="1"]'))
+        if shot:
+            pngs.append(shot)
+        return combine(ctx, pngs), info.get("players", [])
+    except Exception as ex:
+        print(f"  page de la bannière indisponible ({ex.__class__.__name__})")
+        return None, []
+    finally:
+        back_to_english(page)
+        page.close()
+
+
+def banner_embed(b, players):
+    kind = b.get("kind", "")
+    kind_fr = {"paid": "Payant", "free": "Gratuit"}.get(kind.lower(), kind.capitalize())
+    color = {"payant": 0xE91E63, "gratuit": 0x2ECC71}.get(kind_fr.lower(), 0xF1C40F)
+    names = [pl["name"] for pl in players if pl["name"]]
+    title = "⭐ " + ", ".join(dict.fromkeys(names[:3])) if names else "Recrutement"
+    lines = [f"⏳ Se termine <t:{b['end_ts']}:R>"]
+    if b.get("start_ts"):
+        lines.append(f"🗓️ Du <t:{b['start_ts']}:f> au <t:{b['end_ts']}:f>")
+    if players:
+        lines.append("")
+        lines += [f"• **{pl['name']}**" + (f" — {pl['rate']}" if pl["rate"] else "") for pl in players if pl["name"]]
+    return {
+        "author": {"name": "🎰 Recrutement en cours" + (f" · {kind_fr}" if kind_fr else "")},
+        "title": title[:256],
+        "url": b["url"],
+        "description": "\n".join(lines)[:4000],
+        "color": color,
+        "footer": {"text": "sunagitsunedt.com · le message disparaît à la fin de la bannière"},
+    }
+
+
+def update_banner_board(ctx, page, tracker):
+    """Salon des bannières en cours : supprime les bannières finies, poste les nouvelles."""
+    if not WEBHOOK_BANNIERES:
+        print("[bannières] pas de webhook DISCORD_WEBHOOK_BANNIERES : section ignorée.")
+        return
+    if TEST_MODE:
+        print("[bannières] mode test : rien n'est posté ni supprimé dans le salon des bannières.")
+        return
+    board = tracker.state.setdefault("banners", {})
+    now = int(time.time())
+
+    # 1) bannières en cours sur le site
+    page.goto(f"{SITE}/Transfers", wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(2000)
+    set_lang(page, "EN")
+    try:
+        page.wait_for_selector('main article a[href*="TransferDetails"]', timeout=60000)
+    except Exception:
+        pass
+    page.wait_for_timeout(3000)
+    live = page.evaluate(TRANSFERS_JS)
+    for b in live:
+        b["start_ts"], b["end_ts"] = to_unix(b["start"]), to_unix(b["end"])
+    print(f"[bannières] {len(live)} bannière(s) en cours sur le site")
+
+    # 2) suppression des bannières terminées (d'après leur date de fin)
+    ends = {b["id"]: b["end_ts"] for b in live if b["end_ts"]}
+    for bid, info in list(board.items()):
+        if bid in ends:
+            info["end"] = ends[bid]  # bannière prolongée : on suit la nouvelle date
+        if info.get("end") and info["end"] <= now:
+            print(f"[bannières] fin de {bid} : suppression du message")
+            if delete_message(WEBHOOK_BANNIERES, info["msg"]):
+                del board[bid]
+                tracker.save()
+
+    # 3) nouvelles bannières (de la plus ancienne à la plus récente)
+    new = [b for b in live if b["id"] not in board and b["end_ts"] and b["end_ts"] > now
+           and (not b["start_ts"] or b["start_ts"] <= now)]  # seulement celles qui ont commencé
+    new.sort(key=lambda b: b["start_ts"] or 0)
+    for b in new:
+        print(f"[bannières] nouvelle bannière {b['id']}")
+        png, players = banner_post(ctx, b)
+        mid = post_one(banner_embed(b, players), png, webhook=WEBHOOK_BANNIERES)
+        if not mid:
+            break
+        if mid is not True:
+            board[b["id"]] = {"msg": mid, "end": b["end_ts"]}
+            tracker.save()
+
+
 def unit_sheet(ctx, u):
     """Ouvre la fiche du perso et renvoie (capture du haut de la fiche, infos texte)."""
     if not u.get("url"):
@@ -556,8 +735,10 @@ def combine(ctx, pngs):
     Discord soient alignées. 3 captures (fiche, attaques, kit) : fiche + attaques à gauche, kit à droite.
     2 captures (bannière + rate up) : l'une sous l'autre."""
     pngs = [p for p in (pngs or []) if p]
-    if len(pngs) <= 1:
-        return pngs[0] if pngs else None
+    if not pngs:
+        return None
+    if len(pngs) == 1 and (pngs[0][:4] == b"\x89PNG" or pngs[0][:2] == b"\xff\xd8"):
+        return pngs[0]  # une seule image déjà en PNG/JPEG : rien à assembler
     import base64
     uri = lambda p: "data:image/png;base64," + base64.b64encode(p).decode()
     img = lambda p: f'<img src="{uri(p)}" style="width:100%;display:block">'
@@ -854,6 +1035,11 @@ def main():
                         page.get_by_role("button", name="Reworked", exact=True).click()
                         page.wait_for_timeout(5000)
                     send_units("units", new_units)
+
+        try:
+            update_banner_board(ctx, page, tracker)
+        except Exception as ex:
+            print(f"[bannières] erreur ({ex.__class__.__name__}: {ex})")
 
         browser.close()
 
