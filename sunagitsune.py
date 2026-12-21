@@ -43,8 +43,9 @@ COLORS = {
 # ---------- Lecture du site (JavaScript exécuté dans la page) ----------
 
 NEWS_JS = r"""
-() => [...document.querySelectorAll('main h3')].map(h3 => {
+() => [...document.querySelectorAll('main h3')].map((h3, idx) => {
   const box = h3.closest('button, [role=button], li, article') || h3.parentElement.parentElement;
+  box.setAttribute('data-relay-news', String(idx));
   const text = box.innerText || '';
   const date = (text.match(/\d{2}\.\d{2}\.\d{2}(?!\d)/) || [''])[0];
   const period = (text.match(/\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} JST(?:\s*～\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} JST)?/) || [''])[0];
@@ -54,7 +55,7 @@ NEWS_JS = r"""
       .filter(b => b !== box && !b.querySelector('h3'))
       .map(b => b.innerText.trim()).filter(Boolean);
   const img = [...box.querySelectorAll('img')].find(i => i.src && i.src.startsWith('http'));
-  return {title: h3.innerText.trim(), category, date, period, subs, image: img ? img.src : null};
+  return {idx, title: h3.innerText.trim(), category, date, period, subs, image: img ? img.src : null};
 })
 """
 
@@ -72,9 +73,10 @@ UNITS_JS = r"""
       let card = img;
       for (let i = 0; i < 5 && card && !card.querySelector('p'); i++) card = card.parentElement;
       const ps = card ? [...card.querySelectorAll('p')].map(p => clean(p.textContent)).filter(Boolean) : [];
+      if (card) card.setAttribute('data-relay-soon', String(coming.length));
       const name = clean(img.alt);
       const title = ps.find(p => p !== name) || '';
-      coming.push({id: 'soon|' + name + '|' + title, name, title, url: null,
+      coming.push({idx: coming.length, id: 'soon|' + name + '|' + title, name, title, url: null,
                    image: img.src && img.src.startsWith('http') ? img.src : null, date: '', tag: 'Coming Soon'});
     }
   }
@@ -138,40 +140,6 @@ EVENTS_JS = r"""
 """
 
 
-def scrape():
-    data = {"news": None, "events": None, "units": None, "reworks": None, "coming": None}
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        page = browser.new_page(locale="en-US", timezone_id="Europe/Paris",
-                                viewport={"width": 1400, "height": 2000})
-
-        def open_page(path, selector):
-            page.goto(f"{SITE}/{path}", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_selector(selector, timeout=60000)
-            page.wait_for_timeout(4000)  # laisse le contenu finir de charger
-
-        if POST_NEWS:
-            open_page("News", "main h3")
-            data["news"] = page.evaluate(NEWS_JS)
-
-        if POST_EVENTS:
-            open_page("Events", "main h3")
-            data["events"] = page.evaluate(EVENTS_JS)
-
-        if POST_NEW_UNITS or POST_COMING_SOON or POST_REWORKS:
-            open_page("Units", 'main a[href*="UnitDetails"]')
-            units = page.evaluate(UNITS_JS)
-            data["coming"] = units["coming"]
-            data["units"] = [u for u in units["list"] if not u["tag"].lower().startswith("rework")]
-            if POST_REWORKS:
-                page.get_by_role("button", name="Reworked", exact=True).click()
-                page.wait_for_timeout(5000)
-                data["reworks"] = page.evaluate(UNITS_JS)["list"]
-
-        browser.close()
-    return data
-
-
 # ---------- Construction des messages Discord ----------
 
 def news_id(n):
@@ -217,7 +185,7 @@ def unit_embed(u, kind):
     }
     if u.get("url"):
         e["url"] = u["url"]
-    if u.get("image"):
+    if u.get("image") and kind == "coming":  # en liste compacte, l'image des persos n'est que le fond
         e["image"] = {"url": u["image"]}
     return e
 
@@ -243,23 +211,110 @@ def event_embed(ev):
     return e
 
 
-def post_embeds(embeds) -> bool:
-    for i in range(0, len(embeds), 10):  # Discord : 10 embeds max par message
-        payload = {"username": BOT_NAME, "embeds": embeds[i:i + 10],
-                   "allowed_mentions": {"parse": []}}
-        for _ in range(5):
-            r = requests.post(WEBHOOK, json=payload, timeout=30)
-            if r.status_code == 429:
-                time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
-                continue
-            if r.status_code >= 400:
-                print(f"  Erreur Discord {r.status_code} : {r.text[:300]}")
-                return False
-            break
+def post_one(embed, png: bytes | None = None) -> bool:
+    """Envoie une carte sur Discord, avec la capture d'écran en grande image si on en a une."""
+    if png:
+        embed = dict(embed)
+        embed.pop("thumbnail", None)
+        embed["image"] = {"url": "attachment://carte.png"}
+    payload = {"username": BOT_NAME, "embeds": [embed], "allowed_mentions": {"parse": []}}
+    for _ in range(5):
+        if png:
+            r = requests.post(WEBHOOK, timeout=60, files={
+                "payload_json": (None, json.dumps(payload), "application/json"),
+                "files[0]": ("carte.png", png, "image/png")})
         else:
+            r = requests.post(WEBHOOK, json=payload, timeout=30)
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+            continue
+        if r.status_code >= 400:
+            print(f"  Erreur Discord {r.status_code} : {r.text[:300]}")
             return False
         time.sleep(1)
-    return True
+        return True
+    return False
+
+
+WAIT_IMAGES_JS = """
+el => Promise.all([...el.querySelectorAll('img')].map(i => i.complete ? 1 :
+    new Promise(r => { i.addEventListener('load', r); i.addEventListener('error', r); setTimeout(r, 6000); })))
+"""
+
+
+def snapshot(page, locator) -> bytes | None:
+    """Capture d'écran d'un élément de la page (bannière, carte de perso…)."""
+    try:
+        if locator.count() == 0:
+            return None
+        el = locator.first
+        el.scroll_into_view_if_needed(timeout=10000)
+        page.wait_for_timeout(800)
+        el.evaluate(WAIT_IMAGES_JS)
+        page.wait_for_timeout(500)
+        png = el.screenshot(timeout=15000)
+        return png if len(png) < 9 * 1024 * 1024 else None
+    except Exception as ex:  # pas de capture : on postera sans
+        print(f"  capture impossible ({ex.__class__.__name__})")
+        return None
+
+
+class Tracker:
+    """Se souvient de ce qui a déjà été posté (state.json)."""
+
+    def __init__(self):
+        self.state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+        if self.state.get("version", 1) < 2:
+            self.state.pop("coming", None)  # nouveau format des persos "Coming Soon"
+            self.state["version"] = 2
+
+    def to_post(self, key, items):
+        """items = [(id, élément)] du plus ancien au plus récent. Renvoie ceux à poster."""
+        print(f"[{key}] {len(items)} élément(s) trouvé(s) sur le site")
+        for _, it in items[-3:]:
+            print("   ex:", json.dumps({k: v for k, v in it.items() if k != "idx"}, ensure_ascii=False)[:200])
+        if not items:
+            print(f"[{key}] rien trouvé : le site a peut-être changé, section ignorée.")
+            return []
+        if TEST_MODE:
+            print(f"[{key}] mode test : envoi de l'élément le plus récent")
+            return [items[-1]]
+        seen = self.state.get(key)
+        if seen is None:
+            self.state[key] = [i for i, _ in items][-KEEP_IDS:]
+            print(f"[{key}] premier lancement : {len(items)} élément(s) mémorisé(s), rien posté.")
+            return []
+        seen_set, new = set(seen), []
+        for i, it in items:
+            if i not in seen_set:
+                seen_set.add(i)
+                new.append((i, it))
+        if len(new) > MAX_NEW_PER_RUN:
+            print(f"[{key}] {len(new)} nouveautés d'un coup : mémorisées sans être postées.")
+            self.mark(key, [i for i, _ in new])
+            return []
+        if new:
+            print(f"[{key}] {len(new)} nouveauté(s) à poster")
+        return new
+
+    def mark(self, key, ids):
+        if TEST_MODE:
+            return
+        seen = self.state.setdefault(key, [])
+        seen.extend(ids)
+        self.state[key] = seen[-KEEP_IDS:]
+
+    def save(self):
+        if not TEST_MODE:
+            STATE_FILE.write_text(json.dumps(self.state, indent=1) + "\n")
+
+
+def send_all(tracker, key, new, make_embed, make_png=None):
+    for i, it in new:
+        png = make_png(it) if make_png else None
+        if not post_one(make_embed(it), png):
+            break  # on réessaiera au prochain lancement
+        tracker.mark(key, [i])
 
 
 # ---------- Programme principal ----------
@@ -267,71 +322,80 @@ def post_embeds(embeds) -> bool:
 def main():
     if not WEBHOOK:
         sys.exit("DISCORD_WEBHOOK_URL manquant (à ajouter dans les secrets GitHub).")
+    tracker = Tracker()
 
-    data = scrape()
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
-    if state.get("version", 1) < 2:
-        state.pop("coming", None)  # nouveau format des persos "Coming Soon"
-        state["version"] = 2
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(locale="en-US", timezone_id="Europe/Paris",
+                                viewport={"width": 1280, "height": 1000}, device_scale_factor=2)
 
-    sections = []
-    if data["news"] is not None:
-        skip = {c.upper() for c in SKIP_NEWS_CATEGORIES}
-        news = [n for n in data["news"] if n["title"] and n["category"].upper() not in skip]
-        news.reverse()  # le site affiche le plus récent en premier
-        sections.append(("news", [(news_id(n), n) for n in news], news_embed))
-    if data["events"] is not None:
-        evs = list(reversed([e for e in data["events"] if e["title"]]))
-        sections.append(("events", [(e["id"], e) for e in evs], event_embed))
-    for kind in ("units", "reworks", "coming"):
-        if data[kind] is not None:
-            if kind == "units":
-                ids_items = [(u["uid"], u) for u in data[kind]]
-            elif kind == "reworks":
-                ids_items = [(f"rw|{u['uid']}|{u['date']}", u) for u in data[kind]]
-            else:
-                ids_items = [(u["id"], u) for u in data[kind]]
-            ids_items.reverse()
-            sections.append((kind, ids_items, lambda u, k=kind: unit_embed(u, k)))
+        def open_page(path, selector):
+            page.goto(f"{SITE}/{path}", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_selector(selector, timeout=60000)
+            page.wait_for_timeout(4000)  # laisse le contenu finir de charger
 
-    for key, items, make_embed in sections:
-        print(f"[{key}] {len(items)} élément(s) trouvé(s) sur le site")
-        for _, it in items[-3:]:
-            print("   ex:", json.dumps(it, ensure_ascii=False)[:200])
-        if not items:
-            print(f"[{key}] rien trouvé : le site a peut-être changé, section ignorée.")
-            continue
-        if TEST_MODE:
-            # Mode test : on poste juste l'élément le plus récent, sans rien mémoriser
-            print(f"[{key}] mode test : envoi de l'élément le plus récent")
-            post_embeds([make_embed(items[-1][1])])
-            continue
+        # ----- News : capture de la carte complète (bannière, titre, dates)
+        if POST_NEWS:
+            open_page("News", "main h3")
+            skip = {c.upper() for c in SKIP_NEWS_CATEGORIES}
+            news = [n for n in page.evaluate(NEWS_JS) if n["title"] and n["category"].upper() not in skip]
+            news.reverse()  # le site affiche le plus récent en premier
+            new = tracker.to_post("news", [(news_id(n), n) for n in news])
+            send_all(tracker, "news", new, news_embed,
+                     lambda n: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]')))
 
-        seen = state.get(key)
-        ids = [i for i, _ in items]
-        if seen is None:
-            # Premier lancement de cette section : on mémorise tout sans poster
-            state[key] = ids[-KEEP_IDS:]
-            print(f"[{key}] premier lancement : {len(ids)} élément(s) mémorisé(s), rien posté.")
-            continue
+        # ----- Events : image de l'event (déjà parfait)
+        if POST_EVENTS:
+            open_page("Events", "main h3")
+            evs = list(reversed([e for e in page.evaluate(EVENTS_JS) if e["title"]]))
+            new = tracker.to_post("events", [(e["id"], e) for e in evs])
+            send_all(tracker, "events", new, event_embed)
 
-        seen_set, new = set(seen), []
-        for i, it in items:
-            if i not in seen_set:
-                seen_set.add(i)
-                new.append((i, it))
-        if len(new) > MAX_NEW_PER_RUN:
-            # Trop de nouveautés d'un coup : sûrement un changement du site, on évite de spammer
-            print(f"[{key}] {len(new)} nouveautés d'un coup : mémorisées sans être postées.")
-            seen.extend(i for i, _ in new)
-        elif new:
-            print(f"[{key}] {len(new)} nouveauté(s) à poster")
-            if post_embeds([make_embed(it) for _, it in new]):
-                seen.extend(i for i, _ in new)
-        state[key] = seen[-KEEP_IDS:]
+        # ----- Units : nouveaux persos, reworks, Coming Soon
+        if POST_NEW_UNITS or POST_COMING_SOON or POST_REWORKS:
+            open_page("Units", 'main a[href*="UnitDetails"]')
+            data = page.evaluate(UNITS_JS)
 
-    if not TEST_MODE:
-        STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
+            if POST_COMING_SOON:
+                coming = list(reversed(data["coming"]))
+                new = tracker.to_post("coming", [(u["id"], u) for u in coming])
+                send_all(tracker, "coming", new, lambda u: unit_embed(u, "coming"),
+                         lambda u: snapshot(page, page.locator(f'[data-relay-soon="{u["idx"]}"]')))
+
+            new_units = []
+            if POST_NEW_UNITS:
+                units = [u for u in data["list"] if not u["tag"].lower().startswith("rework")]
+                new_units = tracker.to_post("units", [(u["uid"], u) for u in reversed(units)])
+
+            new_rw = []
+            if POST_REWORKS:
+                page.get_by_role("button", name="Reworked", exact=True).click()
+                page.wait_for_timeout(5000)
+                rws = page.evaluate(UNITS_JS)["list"]
+                new_rw = tracker.to_post("reworks", [(f"rw|{u['uid']}|{u['date']}", u) for u in reversed(rws)])
+
+            # Pour les images des persos, on passe en "grandes cartes" (l'illustration complète)
+            if new_units or new_rw:
+                try:
+                    page.get_by_role("button", name="Large cards", exact=True).click()
+                    page.wait_for_timeout(4000)
+                except Exception:
+                    print("  bouton 'Large cards' introuvable : persos postés sans grande image")
+
+                def unit_png(u):
+                    return snapshot(page, page.locator(f'main a[href*="id={u["uid"]}"]'))
+
+                if new_rw:
+                    send_all(tracker, "reworks", new_rw, lambda u: unit_embed(u, "reworks"), unit_png)
+                if new_units:
+                    if POST_REWORKS:  # on enlève le filtre "Reworked" pour revoir les nouveautés
+                        page.get_by_role("button", name="Reworked", exact=True).click()
+                        page.wait_for_timeout(5000)
+                    send_all(tracker, "units", new_units, lambda u: unit_embed(u, "units"), unit_png)
+
+        browser.close()
+
+    tracker.save()
 
 
 if __name__ == "__main__":
