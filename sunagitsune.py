@@ -20,13 +20,14 @@ from playwright.sync_api import sync_playwright
 
 # ======================= RÉGLAGES =======================
 SITE = "https://sunagitsunedt.com"
-BOT_NAME = "NT Mouss"
+BOT_NAME = "Sunagitsune DT"
 
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
 POST_NEW_UNITS = True     # nouveaux persos (page Units)
 POST_REWORKS = True       # persos retravaillés / ajustés (filtre "Reworked" de la page Units)
 POST_COMING_SOON = True   # persos à venir ("Coming Soon" de la page Units)
+POST_RATE_UP = True       # actus de recrutement : ajouter la photo des persos en rate up (page de l'annonce)
 LANGUE = "FR"             # langue des images et des titres postés : "FR" ou "EN"
 POST_UNIT_SHEET = True    # pour les persos : capture de leur fiche (page UnitDetails) au lieu de la petite carte
 
@@ -473,6 +474,46 @@ def card_thumb(page, uid):
         return None
 
 
+RATEUP_JS = r"""
+() => {
+  const label = [...document.querySelectorAll('main *')].find(e =>
+      e.children.length === 0 && /featured|vedette/i.test(e.textContent || ''));
+  if (!label) return null;
+  let el = label;
+  while (el.parentElement && el.parentElement.tagName !== 'MAIN' && !el.querySelector('a[href*="UnitDetails"]'))
+    el = el.parentElement;
+  if (!el.querySelector('a[href*="UnitDetails"]')) return null;
+  el.setAttribute('data-relay-rateup', '1');
+  const names = [...el.querySelectorAll('a[href*="UnitDetails"]')].map(a => {
+    const ps = [...a.querySelectorAll('p')].map(p => p.textContent.trim()).filter(Boolean);
+    return ps[0] || '';
+  }).filter(Boolean);
+  return {names};
+}
+"""
+
+
+def rate_up(page, idx):
+    """Ouvre l'annonce n°idx de la page News et photographie le bloc des persos en rate up.
+    Renvoie (image, lien de l'annonce, noms des persos)."""
+    try:
+        page.goto(f"{SITE}/News", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector("main h3", timeout=60000)
+        page.wait_for_timeout(3000)
+        page.evaluate(NEWS_JS)  # repère à nouveau les actus (même ordre)
+        page.locator(f'[data-relay-news="{idx}"]').first.click()
+        page.wait_for_url(re.compile(r"notice="), timeout=15000)
+        page.wait_for_timeout(3500)
+        info = page.evaluate(RATEUP_JS)
+        if not info:
+            return None, page.url, []
+        png = snapshot(page, page.locator('[data-relay-rateup="1"]'))
+        return png, page.url, info["names"]
+    except Exception as ex:
+        print(f"  rate up introuvable ({ex.__class__.__name__})")
+        return None, None, []
+
+
 def unit_sheet(ctx, u):
     """Ouvre la fiche du perso et renvoie (capture du haut de la fiche, infos texte)."""
     if not u.get("url"):
@@ -622,9 +663,32 @@ def main():
                         n["category_en"] = n["category"]
                         n["title"], n["category_show"] = t["title"], t["category"].capitalize()
                         n["period"], n["subs"] = t["period"] or n["period"], t["subs"]
-            send_all(tracker, "news", new, news_embed,
-                     lambda n: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]')))
             if new:
+                # 1) photo de chaque carte d'actu (bannière) depuis la liste
+                to_display_lang(page)
+                cards = {n["idx"]: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]')) for _, n in new}
+                # 2) pour les recrutements : on ouvre l'annonce et on prend les persos en rate up
+                extra = {}
+                for _, n in new:
+                    if POST_RATE_UP and "TRANSFER" in n.get("category_en", n["category"]).upper():
+                        extra[n["idx"]] = rate_up(page, n["idx"])
+                # 3) envoi : bannière + rate up dans le même message
+                for i, n in new:
+                    pngs = [cards.get(n["idx"])]
+                    rate_png, url, names = extra.get(n["idx"], (None, None, []))
+                    embed = news_embed(n)
+                    if url:
+                        embed["url"] = url
+                    if names:
+                        embed["description"] = (embed["description"] + "\n⭐ **Rate up :** " + ", ".join(names))[:4000]
+                    if rate_png:
+                        pngs.append(rate_png)
+                    pngs = [p for p in pngs if p]
+                    if len(pngs) > 1:  # bannière en haut, rate up en dessous : une seule image
+                        pngs = combine(page.context, pngs)
+                    if not post_one(embed, pngs):
+                        break
+                    tracker.mark("news", [i])
                 back_to_english(page)
 
         # ----- Events : image de l'event (déjà parfait)
