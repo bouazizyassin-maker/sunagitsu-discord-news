@@ -220,15 +220,16 @@ def post_one(embed, pngs=None) -> bool:
     embeds = [dict(embed)]
     if pngs:
         embeds[0].pop("thumbnail", None)
-        embeds[0]["image"] = {"url": "attachment://image0.png"}
+        names = [f"image{k}.jpg" if p[:2] == b"\xff\xd8" else f"image{k}.png" for k, p in enumerate(pngs)]
+        embeds[0]["image"] = {"url": f"attachment://{names[0]}"}
         for k in range(1, len(pngs)):  # images supplémentaires sous la carte principale
-            embeds.append({"color": embed.get("color", 0x5865F2), "image": {"url": f"attachment://image{k}.png"}})
+            embeds.append({"color": embed.get("color", 0x5865F2), "image": {"url": f"attachment://{names[k]}"}})
     payload = {"username": BOT_NAME, "embeds": embeds, "allowed_mentions": {"parse": []}}
     for _ in range(5):
         if pngs:
             files = {"payload_json": (None, json.dumps(payload), "application/json")}
             for k, p in enumerate(pngs):
-                files[f"files[{k}]"] = (f"image{k}.png", p, "image/png")
+                files[f"files[{k}]"] = (names[k], p, "image/jpeg" if names[k].endswith(".jpg") else "image/png")
             r = requests.post(WEBHOOK, timeout=90, files=files)
         else:
             r = requests.post(WEBHOOK, json=payload, timeout=30)
@@ -269,12 +270,12 @@ SECTIONS_JS = r"""
   const txt = el => (el.innerText || '').trim();
   const found = {};
   // Attaques : le panneau de l'onglet "Equipped" (liste des techniques avec leur puissance)
-  const tab = [...document.querySelectorAll('main button')].find(b => /^equipped/i.test(txt(b)));
+  const tab = [...document.querySelectorAll('main button, main [role=button], main [role=tab]')].find(b => /^equipped/i.test(txt(b)));
   if (tab) {
     let el = tab;
     while (el.parentElement && el.parentElement.tagName !== 'MAIN') {
       el = el.parentElement;
-      const skills = [...el.querySelectorAll('button')].filter(b => /\bMM\b/.test(txt(b)) && b !== tab);
+      const skills = [...el.querySelectorAll('button, [role=button]')].filter(b => /\bMM\b/.test(txt(b)) && b !== tab);
       if (skills.length >= 2) { el.setAttribute('data-relay-skills', '1'); found.skills = true; break; }
     }
   }
@@ -284,7 +285,7 @@ SECTIONS_JS = r"""
     let el = h2, best = null;
     while (el.parentElement && el.parentElement.tagName !== 'MAIN') {
       el = el.parentElement;
-      if ([...el.querySelectorAll('button')].some(b => /^stat buffs/i.test(txt(b)))) { best = el; break; }
+      if ([...el.querySelectorAll('button, [role=button], [role=tab]')].some(b => /^stat buffs/i.test(txt(b)))) { best = el; break; }
     }
     if (!best) { // pas de bonus de stats : on prend juste le bloc "Gameplay Effects"
       el = h2;
@@ -294,6 +295,18 @@ SECTIONS_JS = r"""
     best.setAttribute('data-relay-kit', '1'); found.kit = true;
   }
   return found;
+}
+"""
+
+
+EXPAND_JS = """
+el => {
+  for (const d of [el, ...el.querySelectorAll('*')]) {
+    const oy = getComputedStyle(d).overflowY;
+    if (d.scrollHeight > d.clientHeight + 2 && /(auto|scroll|hidden)/.test(oy)) {
+      d.style.maxHeight = 'none'; d.style.height = 'auto'; d.style.overflow = 'visible';
+    }
+  }
 }
 """
 
@@ -311,6 +324,7 @@ def snapshot(page, locator) -> bytes | None:
             return None
         el = locator.first
         el.scroll_into_view_if_needed(timeout=10000)
+        el.evaluate(EXPAND_JS)
         page.wait_for_timeout(800)
         el.evaluate(WAIT_IMAGES_JS)
         page.wait_for_timeout(500)
@@ -340,10 +354,34 @@ def unit_sheet(ctx, u):
             if found.get("kit"):
                 pngs.append(snapshot(page, page.locator('[data-relay-kit="1"]')))
         pngs = [p for p in pngs if p]
-        return (pngs or None), info
+        return (combine(ctx, pngs) if pngs else None), info
     except Exception as ex:
         print(f"  fiche indisponible pour {u.get('name')} ({ex.__class__.__name__})")
         return None, None
+    finally:
+        page.close()
+
+
+def combine(ctx, pngs):
+    """Une seule image : la fiche en haut, puis attaques (gauche) et kit (droite)."""
+    if not pngs or len(pngs) == 1:
+        return pngs[0] if pngs else None
+    import base64
+    uri = lambda p: "data:image/png;base64," + base64.b64encode(p).decode()
+    bottom = "".join(f'<img src="{uri(p)}" style="width:calc({100 // len(pngs[1:])}% - 8px)">' for p in pngs[1:])
+    html = f"""<html><body style="margin:0;background:#0f1115">
+      <div style="padding:16px">
+        <img src="{uri(pngs[0])}" style="width:100%;display:block">
+        <div style="display:flex;gap:16px;margin-top:16px;align-items:flex-start">{bottom}</div>
+      </div></body></html>"""
+    page = ctx.browser.new_page(viewport={"width": 1100, "height": 600}, device_scale_factor=1.5)
+    try:
+        page.set_content(html)
+        page.wait_for_function("[...document.images].every(i => i.complete)", timeout=15000)
+        return page.screenshot(full_page=True, type="jpeg", quality=90)
+    except Exception as ex:
+        print(f"  assemblage impossible ({ex.__class__.__name__}), images envoyées séparément")
+        return pngs
     finally:
         page.close()
 
