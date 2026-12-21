@@ -35,6 +35,7 @@ jobs:
       - run: python sunagitsune.py
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_BANNIERES: ${{ secrets.DISCORD_WEBHOOK_BANNIERES }}
           TEST_MODE: ${{ inputs.test }}
 
       - name: Enregistrer ce qui a été posté
