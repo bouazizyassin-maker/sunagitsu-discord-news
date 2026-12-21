@@ -18,7 +18,7 @@ from playwright.sync_api import sync_playwright
 
 # ======================= RÉGLAGES =======================
 SITE = "https://sunagitsunedt.com"
-BOT_NAME = "Sunagitsune DT"
+BOT_NAME = "NT Mouss"
 
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
