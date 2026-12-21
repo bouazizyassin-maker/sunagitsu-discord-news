@@ -20,7 +20,7 @@ concurrency:
 jobs:
   relay:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -38,8 +38,9 @@ jobs:
           TEST_MODE: ${{ inputs.test }}
 
       - name: Enregistrer ce qui a été posté
+        if: always()   # même si le lancement s'est arrêté en route
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state.json
-          git diff --cached --quiet || (git commit -m "Mise à jour des posts relayés" && git push)
+          git diff --cached --quiet || (git commit -m "Mise à jour des posts relayés" && git pull --rebase && git push)
