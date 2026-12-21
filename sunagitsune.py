@@ -70,7 +70,7 @@ UNITS_JS = r"""
     if (sec) for (const img of sec.querySelectorAll('img[alt]:not([alt=""])')) {
       let card = img;
       for (let i = 0; i < 5 && card && !card.querySelector('p'); i++) card = card.parentElement;
-      const ps = card ? [...card.querySelectorAll('p')].map(p => clean(p.innerText)).filter(Boolean) : [];
+      const ps = card ? [...card.querySelectorAll('p')].map(p => clean(p.textContent)).filter(Boolean) : [];
       const name = clean(img.alt);
       const title = ps.find(p => p !== name) || '';
       coming.push({id: 'soon|' + name + '|' + title, name, title, url: null,
@@ -94,7 +94,7 @@ UNITS_JS = r"""
     const hl = header ? header.innerText.split('\n').map(clean).filter(Boolean) : [];
     const day = hl[0] || '';
     const tag = hl.find(t => /^(new|rework)/i.test(t)) || '';
-    let lines = [...a.querySelectorAll('p')].map(p => clean(p.innerText)).filter(Boolean);
+    let lines = [...a.querySelectorAll('p')].map(p => clean(p.textContent)).filter(Boolean);
     if (!lines.length) lines = (a.innerText || '').split('\n').map(clean).filter(s => s.length > 3);
     if (!lines.length) lines = [...a.querySelectorAll('img[alt]')].map(i => clean(i.alt)).filter(Boolean);
     lines = lines.filter((l, i) => l !== lines[i - 1]);
@@ -174,7 +174,7 @@ def scrape():
 # ---------- Construction des messages Discord ----------
 
 def news_id(n):
-    raw = f"{n['date']}|{n['category']}|{n['title']}|{n['period']}"
+    raw = f"{n['date']}|{n['category'].upper()}|{n['title']}|{n['period']}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
@@ -185,11 +185,11 @@ def news_embed(n):
     for s in n["subs"][:8]:
         desc.append(f"• {s}")
     e = {
-        "author": {"name": f"📰 {n['category'] or 'News'}"},
+        "author": {"name": f"📰 {n['category'].title() or 'News'}"},
         "title": n["title"][:256],
         "url": f"{SITE}/News",
         "description": "\n".join(desc)[:4000],
-        "color": COLORS.get(n["category"], 0x5865F2),
+        "color": COLORS.get(n["category"].title(), 0x5865F2),
         "footer": {"text": f"sunagitsunedt.com · {n['date']}"},
     }
     if n.get("image"):
@@ -230,7 +230,7 @@ def event_embed(ev):
     if ev["section"]:
         desc.append(f"📌 {ev['section']}")
     e = {
-        "author": {"name": f"🏆 {ev['category']}"},
+        "author": {"name": f"🏆 {ev['category'].title()}"},
         "title": ev["title"][:256],
         "url": ev["url"] or f"{SITE}/Events",
         "description": "\n".join(desc),
@@ -269,10 +269,14 @@ def main():
 
     data = scrape()
     state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    if state.get("version", 1) < 2:
+        state.pop("coming", None)  # nouveau format des persos "Coming Soon"
+        state["version"] = 2
 
     sections = []
     if data["news"] is not None:
-        news = [n for n in data["news"] if n["title"] and n["category"] not in SKIP_NEWS_CATEGORIES]
+        skip = {c.upper() for c in SKIP_NEWS_CATEGORIES}
+        news = [n for n in data["news"] if n["title"] and n["category"].upper() not in skip]
         news.reverse()  # le site affiche le plus récent en premier
         sections.append(("news", [(news_id(n), n) for n in news], news_embed))
     if data["events"] is not None:
