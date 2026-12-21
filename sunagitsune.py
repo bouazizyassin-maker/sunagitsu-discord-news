@@ -1,0 +1,327 @@
+"""
+Relais sunagitsunedt.com -> Discord, lancé régulièrement par GitHub Actions.
+
+Le site est une appli JavaScript : on l'ouvre donc dans un vrai navigateur (Playwright),
+on lit les sections suivies, puis on envoie sur Discord ce qui n'a pas encore été posté.
+Les éléments déjà postés sont mémorisés dans state.json.
+"""
+
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import requests
+from playwright.sync_api import sync_playwright
+
+# ======================= RÉGLAGES =======================
+SITE = "https://sunagitsunedt.com"
+BOT_NAME = "Sunagitsune DT"
+
+POST_NEWS = True          # actus du jeu (page News)
+POST_EVENTS = True        # events (page Events)
+POST_NEW_UNITS = True     # nouveaux persos (page Units)
+POST_REWORKS = True       # persos retravaillés / ajustés (filtre "Reworked" de la page Units)
+POST_COMING_SOON = True   # persos à venir ("Coming Soon" de la page Units)
+
+# Catégories d'actus à ignorer, par ex. {"Shop", "Maintenance"}
+SKIP_NEWS_CATEGORIES: set[str] = set()
+# ========================================================
+
+WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
+STATE_FILE = Path(__file__).with_name("state.json")
+KEEP_IDS = 1000
+MAX_NEW_PER_RUN = 40
+COLORS = {
+    "Transfers": 0xF1C40F, "Events": 0x3498DB, "Important": 0xE74C3C,
+    "Shop": 0x9B59B6, "Maintenance": 0x95A5A6, "Update": 0x2ECC71,
+}
+
+# ---------- Lecture du site (JavaScript exécuté dans la page) ----------
+
+NEWS_JS = r"""
+() => [...document.querySelectorAll('main h3')].map(h3 => {
+  const box = h3.closest('button, [role=button], li, article') || h3.parentElement.parentElement;
+  const text = box.innerText || '';
+  const date = (text.match(/\d{2}\.\d{2}\.\d{2}(?!\d)/) || [''])[0];
+  const period = (text.match(/\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} JST(?:\s*～\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} JST)?/) || [''])[0];
+  const prev = h3.previousElementSibling;
+  const category = prev ? prev.innerText.trim() : '';
+  const subs = [...box.querySelectorAll('button, [role=button]')]
+      .filter(b => b !== box && !b.querySelector('h3'))
+      .map(b => b.innerText.trim()).filter(Boolean);
+  const img = [...box.querySelectorAll('img')].find(i => i.src && i.src.startsWith('http'));
+  return {title: h3.innerText.trim(), category, date, period, subs, image: img ? img.src : null};
+})
+"""
+
+UNITS_JS = r"""
+() => {
+  const WEEKDAY = /^\s*(\d{1,2})\s*\n?\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/;
+  const clean = s => (s || '').trim();
+  // Persos "Coming Soon" (cartes sans lien, avec une image nommée)
+  const coming = [];
+  const csH2 = [...document.querySelectorAll('main h2')].find(h => /^coming soon/i.test(clean(h.innerText)));
+  if (csH2) {
+    let sec = csH2;
+    for (let i = 0; i < 6 && sec && !sec.querySelector('img[alt]:not([alt=""])'); i++) sec = sec.parentElement;
+    if (sec) for (const img of sec.querySelectorAll('img[alt]:not([alt=""])')) {
+      let card = img;
+      for (let i = 0; i < 5 && card && !card.querySelector('p'); i++) card = card.parentElement;
+      const ps = card ? [...card.querySelectorAll('p')].map(p => clean(p.innerText)).filter(Boolean) : [];
+      const name = clean(img.alt);
+      const title = ps.find(p => p !== name) || '';
+      coming.push({id: 'soon|' + name + '|' + title, name, title, url: null,
+                   image: img.src && img.src.startsWith('http') ? img.src : null, date: '', tag: 'Coming Soon'});
+    }
+  }
+  // Liste des persos, groupés par jour (en-tête "24 / Thu / New" ou "Rework")
+  const list = [];
+  for (const a of document.querySelectorAll('main a[href*="UnitDetails"]')) {
+    let group = a, header = null;
+    for (let i = 0; i < 5 && group; i++) {
+      group = group.parentElement;
+      const first = group && group.firstElementChild;
+      if (first && !first.contains(a) && WEEKDAY.test(first.innerText || '')) { header = first; break; }
+    }
+    let month = '';
+    for (let el = group; el && !month; el = el.parentElement) {
+      const h2 = el.querySelector(':scope > * h2, :scope > h2');
+      if (h2 && /\d{4}/.test(h2.innerText)) month = clean(h2.innerText);
+    }
+    const hl = header ? header.innerText.split('\n').map(clean).filter(Boolean) : [];
+    const day = hl[0] || '';
+    const tag = hl.find(t => /^(new|rework)/i.test(t)) || '';
+    let lines = [...a.querySelectorAll('p')].map(p => clean(p.innerText)).filter(Boolean);
+    if (!lines.length) lines = (a.innerText || '').split('\n').map(clean).filter(s => s.length > 3);
+    if (!lines.length) lines = [...a.querySelectorAll('img[alt]')].map(i => clean(i.alt)).filter(Boolean);
+    lines = lines.filter((l, i) => l !== lines[i - 1]);
+    const img = [...a.querySelectorAll('img')].find(i => i.src && i.src.startsWith('http'));
+    const uid = (a.href.match(/id=([^&]+)/) || [, a.href])[1];
+    list.push({uid, name: lines[0] || clean(a.getAttribute('aria-label') || a.title || ''),
+               title: lines[1] || '', url: a.href, image: img ? img.src : null,
+               date: [day, month].filter(Boolean).join(' '), tag});
+  }
+  return {coming, list};
+}
+"""
+
+EVENTS_JS = r"""
+() => [...document.querySelectorAll('main h3')].map(h3 => {
+  const clean = s => (s || '').trim();
+  let card = h3.closest('a');
+  if (!card) {
+    card = h3;
+    for (let i = 0; i < 5 && card.parentElement; i++) {
+      card = card.parentElement;
+      if (card.querySelector('img') || /[AP]M/.test(card.innerText)) { if (card.querySelector('img')) break; }
+    }
+  }
+  const text = card.innerText || '';
+  const dates = text.match(/[A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2} ?[AP]M/g) || [];
+  let section = '';
+  for (let el = card; el && !section; el = el.parentElement) {
+    const h2 = el.querySelector('h2');
+    if (h2) section = clean(h2.innerText);
+  }
+  const prev = h3.previousElementSibling;
+  const category = clean(prev && prev.tagName === 'P' ? prev.innerText : '') || 'Event';
+  const img = [...card.querySelectorAll('img')].find(i => i.src && i.src.startsWith('http'));
+  const url = card.tagName === 'A' ? card.href : null;
+  return {id: url || ('ev|' + clean(h3.innerText) + '|' + (dates[0] || '')),
+          title: clean(h3.innerText), category, start: dates[0] || '', end: dates[1] || '',
+          section, url, image: img ? img.src : null};
+})
+"""
+
+
+def scrape():
+    data = {"news": None, "events": None, "units": None, "reworks": None, "coming": None}
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(locale="en-US", timezone_id="Europe/Paris",
+                                viewport={"width": 1400, "height": 2000})
+
+        def open_page(path, selector):
+            page.goto(f"{SITE}/{path}", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_selector(selector, timeout=60000)
+            page.wait_for_timeout(4000)  # laisse le contenu finir de charger
+
+        if POST_NEWS:
+            open_page("News", "main h3")
+            data["news"] = page.evaluate(NEWS_JS)
+
+        if POST_EVENTS:
+            open_page("Events", "main h3")
+            data["events"] = page.evaluate(EVENTS_JS)
+
+        if POST_NEW_UNITS or POST_COMING_SOON or POST_REWORKS:
+            open_page("Units", 'main a[href*="UnitDetails"]')
+            units = page.evaluate(UNITS_JS)
+            data["coming"] = units["coming"]
+            data["units"] = [u for u in units["list"] if not u["tag"].lower().startswith("rework")]
+            if POST_REWORKS:
+                page.get_by_role("button", name="Reworked", exact=True).click()
+                page.wait_for_timeout(5000)
+                data["reworks"] = page.evaluate(UNITS_JS)["list"]
+
+        browser.close()
+    return data
+
+
+# ---------- Construction des messages Discord ----------
+
+def news_id(n):
+    raw = f"{n['date']}|{n['category']}|{n['title']}|{n['period']}"
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def news_embed(n):
+    desc = []
+    if n["period"]:
+        desc.append(f"🗓️ {n['period']}")
+    for s in n["subs"][:8]:
+        desc.append(f"• {s}")
+    e = {
+        "author": {"name": f"📰 {n['category'] or 'News'}"},
+        "title": n["title"][:256],
+        "url": f"{SITE}/News",
+        "description": "\n".join(desc)[:4000],
+        "color": COLORS.get(n["category"], 0x5865F2),
+        "footer": {"text": f"sunagitsunedt.com · {n['date']}"},
+    }
+    if n.get("image"):
+        e["image"] = {"url": n["image"]}
+    return e
+
+
+UNIT_STYLE = {
+    "units":   ("🆕 Nouveau perso", 0x2ECC71),
+    "reworks": ("🔧 Perso retravaillé (rework)", 0x1ABC9C),
+    "coming":  ("🔜 Bientôt disponible", 0xE67E22),
+}
+
+
+def unit_embed(u, kind):
+    label, color = UNIT_STYLE[kind]
+    desc = u["title"] + (f"\n📅 {u['date']}" if u.get("date") else "")
+    e = {
+        "author": {"name": label},
+        "title": (u["name"] or "Perso")[:256],
+        "description": desc[:4000],
+        "color": color,
+        "footer": {"text": "sunagitsunedt.com"},
+    }
+    if u.get("url"):
+        e["url"] = u["url"]
+    if u.get("image"):
+        e["thumbnail"] = {"url": u["image"]}
+    return e
+
+
+def event_embed(ev):
+    desc = []
+    if ev["start"]:
+        desc.append(f"▶️ Début : {ev['start']}")
+    if ev["end"]:
+        desc.append(f"⏹️ Fin : {ev['end']}")
+    if ev["section"]:
+        desc.append(f"📌 {ev['section']}")
+    e = {
+        "author": {"name": f"🏆 {ev['category']}"},
+        "title": ev["title"][:256],
+        "url": ev["url"] or f"{SITE}/Events",
+        "description": "\n".join(desc),
+        "color": 0x3498DB,
+        "footer": {"text": "sunagitsunedt.com · heures de Paris"},
+    }
+    if ev.get("image"):
+        e["thumbnail"] = {"url": ev["image"]}
+    return e
+
+
+def post_embeds(embeds) -> bool:
+    for i in range(0, len(embeds), 10):  # Discord : 10 embeds max par message
+        payload = {"username": BOT_NAME, "embeds": embeds[i:i + 10],
+                   "allowed_mentions": {"parse": []}}
+        for _ in range(5):
+            r = requests.post(WEBHOOK, json=payload, timeout=30)
+            if r.status_code == 429:
+                time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+                continue
+            if r.status_code >= 400:
+                print(f"  Erreur Discord {r.status_code} : {r.text[:300]}")
+                return False
+            break
+        else:
+            return False
+        time.sleep(1)
+    return True
+
+
+# ---------- Programme principal ----------
+
+def main():
+    if not WEBHOOK:
+        sys.exit("DISCORD_WEBHOOK_URL manquant (à ajouter dans les secrets GitHub).")
+
+    data = scrape()
+    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+
+    sections = []
+    if data["news"] is not None:
+        news = [n for n in data["news"] if n["title"] and n["category"] not in SKIP_NEWS_CATEGORIES]
+        news.reverse()  # le site affiche le plus récent en premier
+        sections.append(("news", [(news_id(n), n) for n in news], news_embed))
+    if data["events"] is not None:
+        evs = list(reversed([e for e in data["events"] if e["title"]]))
+        sections.append(("events", [(e["id"], e) for e in evs], event_embed))
+    for kind in ("units", "reworks", "coming"):
+        if data[kind] is not None:
+            if kind == "units":
+                ids_items = [(u["uid"], u) for u in data[kind]]
+            elif kind == "reworks":
+                ids_items = [(f"rw|{u['uid']}|{u['date']}", u) for u in data[kind]]
+            else:
+                ids_items = [(u["id"], u) for u in data[kind]]
+            ids_items.reverse()
+            sections.append((kind, ids_items, lambda u, k=kind: unit_embed(u, k)))
+
+    for key, items, make_embed in sections:
+        print(f"[{key}] {len(items)} élément(s) trouvé(s) sur le site")
+        for _, it in items[-3:]:
+            print("   ex:", json.dumps(it, ensure_ascii=False)[:200])
+        if not items:
+            print(f"[{key}] rien trouvé : le site a peut-être changé, section ignorée.")
+            continue
+
+        seen = state.get(key)
+        ids = [i for i, _ in items]
+        if seen is None:
+            # Premier lancement de cette section : on mémorise tout sans poster
+            state[key] = ids[-KEEP_IDS:]
+            print(f"[{key}] premier lancement : {len(ids)} élément(s) mémorisé(s), rien posté.")
+            continue
+
+        seen_set, new = set(seen), []
+        for i, it in items:
+            if i not in seen_set:
+                seen_set.add(i)
+                new.append((i, it))
+        if len(new) > MAX_NEW_PER_RUN:
+            # Trop de nouveautés d'un coup : sûrement un changement du site, on évite de spammer
+            print(f"[{key}] {len(new)} nouveautés d'un coup : mémorisées sans être postées.")
+            seen.extend(i for i, _ in new)
+        elif new:
+            print(f"[{key}] {len(new)} nouveauté(s) à poster")
+            if post_embeds([make_embed(it) for _, it in new]):
+                seen.extend(i for i, _ in new)
+        state[key] = seen[-KEEP_IDS:]
+
+    STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    main()
