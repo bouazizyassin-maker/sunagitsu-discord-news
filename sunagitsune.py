@@ -31,6 +31,7 @@ SKIP_NEWS_CATEGORIES: set[str] = set()
 # ========================================================
 
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
+TEST_MODE = os.environ.get("TEST_MODE", "").lower() == "true"
 STATE_FILE = Path(__file__).with_name("state.json")
 KEEP_IDS = 1000
 MAX_NEW_PER_RUN = 40
@@ -300,6 +301,11 @@ def main():
         if not items:
             print(f"[{key}] rien trouvé : le site a peut-être changé, section ignorée.")
             continue
+        if TEST_MODE:
+            # Mode test : on poste juste l'élément le plus récent, sans rien mémoriser
+            print(f"[{key}] mode test : envoi de l'élément le plus récent")
+            post_embeds([make_embed(items[-1][1])])
+            continue
 
         seen = state.get(key)
         ids = [i for i, _ in items]
@@ -324,7 +330,8 @@ def main():
                 seen.extend(i for i, _ in new)
         state[key] = seen[-KEEP_IDS:]
 
-    STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
+    if not TEST_MODE:
+        STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
 
 
 if __name__ == "__main__":
