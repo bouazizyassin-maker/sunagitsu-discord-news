@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/30 * * * *"   # toutes les 30 minutes (GitHub peut avoir un peu de retard)
   workflow_dispatch:          # bouton "Run workflow" pour lancer à la main
+    inputs:
+      test:
+        description: "Mode test : poster un exemple de chaque catégorie"
+        type: boolean
+        default: false
 
 permissions:
   contents: write             # pour enregistrer state.json
@@ -30,6 +35,7 @@ jobs:
       - run: python sunagitsune.py
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TEST_MODE: ${{ inputs.test }}
 
       - name: Enregistrer ce qui a été posté
         run: |
