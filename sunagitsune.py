@@ -40,6 +40,7 @@ SKIP_NEWS_CATEGORIES: set[str] = set()
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
 # Salon "bannières en cours" (un webhook à part) : le bot y poste les bannières et supprime celles qui sont finies
 WEBHOOK_BANNIERES = os.environ.get("DISCORD_WEBHOOK_BANNIERES", "")
+BANNIERES_PAYANTES = False  # False : les bannières payantes ne sont pas affichées dans le salon des bannières
 TEST_MODE = os.environ.get("TEST_MODE", "").lower() == "true"
 STATE_FILE = Path(__file__).with_name("state.json")
 KEEP_IDS = 1000
@@ -557,30 +558,44 @@ TRANSFERS_JS = r"""
 FEATURED_JS = r"""
 () => {
   const main = document.querySelector('main');
-  // la bannière : la plus grande image en haut de la page
-  const imgs = [...main.querySelectorAll('img')].filter(i => i.src && i.src.startsWith('http'));
-  imgs.sort((x, y) => (y.naturalWidth * y.naturalHeight) - (x.naturalWidth * x.naturalHeight));
-  const banner = imgs[0] ? imgs[0].src : null;
-  // le bloc "Joueurs en vedette" (titre + cartes) : on les regroupe pour la photo
-  const h2 = [...main.querySelectorAll('h2')].find(h => /featured|vedette/i.test(h.textContent));
-  const players = [];
-  if (h2 && h2.nextElementSibling) {
-    const grid = h2.nextElementSibling;
-    for (const item of grid.children) {
-      const a = item.querySelector('a[href*="UnitDetails"]');
-      if (!a) continue;
-      const name = ([...a.querySelectorAll('p')].map(p => p.textContent.trim()).filter(Boolean)[0]) || '';
-      const rate = ((item.innerText || '').match(/\d+(?:[.,]\d+)?\s?%/) || [''])[0];
-      players.push({name, rate});
+  const out = {banner: false, featured: null, players: []};
+  // 1) la bannière : la plus grande image affichée ; on cache les boutons posés dessus
+  const imgs = [...main.querySelectorAll('img')].map(i => [i, i.getBoundingClientRect()])
+      .filter(([i, r]) => r.width > 300);
+  imgs.sort((x, y) => y[1].width * y[1].height - x[1].width * x[1].height);
+  if (imgs.length) {
+    const [img, r] = imgs[0];
+    let box = img;
+    for (let k = 0; k < 4 && box.parentElement; k++) {
+      const pr = box.parentElement.getBoundingClientRect();
+      if (pr.height > r.height * 1.6) break;  // on ne remonte pas plus haut que le cadre de la bannière
+      box = box.parentElement;
     }
-    const wrap = document.createElement('div');
-    wrap.setAttribute('data-relay-featured', '1');
-    wrap.style.paddingBottom = '16px';
-    h2.parentNode.insertBefore(wrap, h2);
-    wrap.appendChild(h2);
-    wrap.appendChild(grid);
+    box.querySelectorAll('button, a, [class*="badge"], [class*="chip"]').forEach(x => x.style.visibility = 'hidden');
+    box.setAttribute('data-relay-banner', '1');
+    out.banner = true;
   }
-  return {banner, players};
+  // 2) le bloc "Joueurs en vedette" : titre + cartes (zone à photographier)
+  const h2 = [...main.querySelectorAll('h2')].find(h => /featured|vedette/i.test(h.textContent || ''));
+  if (h2) {
+    let box = h2.nextElementSibling;
+    while (box && !box.querySelector('a[href*="UnitDetails"]') && box.tagName !== 'H2') box = box.nextElementSibling;
+    if (box && box.tagName !== 'H2') {
+      for (const a of box.querySelectorAll('a[href*="UnitDetails"]')) {
+        const item = a.parentElement;
+        let lines = [...a.querySelectorAll('p')].map(p => p.textContent.trim()).filter(Boolean);
+        if (!lines.length) lines = (a.innerText || '').split('\n').map(s => s.trim()).filter(s => s.length > 2);
+        if (!lines.length) lines = [...a.querySelectorAll('img[alt]')].map(i => i.alt.trim()).filter(Boolean);
+        const rate = ((item.innerText || '').match(/\d+(?:[.,]\d+)?\s?%/) || [''])[0];
+        out.players.push({name: lines[0] || '', rate});
+      }
+      const r1 = h2.getBoundingClientRect(), r2 = box.getBoundingClientRect();
+      const x = Math.min(r1.left, r2.left) - 8, y = r1.top - 8;
+      out.featured = {x: Math.max(0, x + scrollX), y: Math.max(0, y + scrollY),
+                      width: Math.max(r1.right, r2.right) - x + 8, height: r2.bottom - y + 16};
+    }
+  }
+  return out;
 }
 """
 
@@ -596,25 +611,30 @@ def to_unix(text):
 
 
 def banner_post(ctx, b):
-    """Ouvre la page de la bannière : image de la bannière + bloc des joueurs en vedette (en français)."""
+    """Ouvre la page de la bannière : photo de la bannière + photo des joueurs en vedette (en français)."""
     page = ctx.new_page()
     try:
         page.goto(b["url"], wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_selector("main h2", timeout=60000)
-        page.wait_for_timeout(3000)
+        page.wait_for_selector('main a[href*="UnitDetails"]', timeout=60000)
+        page.wait_for_timeout(2500)
         to_display_lang(page)
+        page.wait_for_timeout(1500)
+        page.evaluate("document.querySelectorAll('main img').forEach(i => i.loading = 'eager')")
         info = page.evaluate(FEATURED_JS)
         pngs = []
         if info.get("banner"):
             try:
-                r = ctx.request.get(info["banner"], timeout=30000)
-                if r.ok:
-                    pngs.append(r.body())
-            except Exception:
-                pass
-        shot = snapshot(page, page.locator('[data-relay-featured="1"]'))
-        if shot:
-            pngs.append(shot)
+                pngs.append(page.locator('[data-relay-banner="1"]').first.screenshot(timeout=15000))
+            except Exception as ex:
+                print(f"  photo de la bannière impossible ({ex.__class__.__name__})")
+        if info.get("featured"):
+            try:
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")  # charge toutes les images
+                page.wait_for_timeout(1500)
+                pngs.append(page.screenshot(full_page=True, clip=info["featured"]))
+            except Exception as ex:
+                print(f"  photo des joueurs en vedette impossible ({ex.__class__.__name__})")
+        print(f"  {len(info.get('players', []))} joueur(s) en vedette, {len(pngs)} image(s)")
         return combine(ctx, pngs), info.get("players", [])
     except Exception as ex:
         print(f"  page de la bannière indisponible ({ex.__class__.__name__})")
@@ -672,13 +692,20 @@ def update_banner_board(ctx, page, tracker):
     print(f"[bannières] {len(live)} bannière(s) en cours sur le site")
 
     # 2) suppression des bannières terminées (d'après leur date de fin)
+    #    et des bannières payantes si on ne veut pas les afficher
     ends = {b["id"]: b["end_ts"] for b in live if b["end_ts"]}
+    paid = {b["id"] for b in live if b["kind"].lower() in ("paid", "payant")}
     for bid, info in list(board.items()):
         if bid in ends:
             info["end"] = ends[bid]  # bannière prolongée : on suit la nouvelle date
+        if not BANNIERES_PAYANTES and bid in paid and info.get("msg"):
+            print(f"[bannières] {bid} est payante : retrait du message")
+            if delete_message(WEBHOOK_BANNIERES, info["msg"]):
+                info["msg"] = None  # gardée en mémoire pour ne pas la reposter
+                tracker.save()
         if info.get("end") and info["end"] <= now:
             print(f"[bannières] fin de {bid} : suppression du message")
-            if delete_message(WEBHOOK_BANNIERES, info["msg"]):
+            if not info.get("msg") or delete_message(WEBHOOK_BANNIERES, info["msg"]):
                 del board[bid]
                 tracker.save()
 
@@ -687,6 +714,10 @@ def update_banner_board(ctx, page, tracker):
            and (not b["start_ts"] or b["start_ts"] <= now)]  # seulement celles qui ont commencé
     new.sort(key=lambda b: b["start_ts"] or 0)
     for b in new:
+        if not BANNIERES_PAYANTES and b["id"] in paid:
+            board[b["id"]] = {"msg": None, "end": b["end_ts"]}  # payante : ignorée
+            tracker.save()
+            continue
         print(f"[bannières] nouvelle bannière {b['id']}")
         png, players = banner_post(ctx, b)
         mid = post_one(banner_embed(b, players), png, webhook=WEBHOOK_BANNIERES)
