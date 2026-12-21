@@ -212,18 +212,24 @@ def event_embed(ev):
     return e
 
 
-def post_one(embed, png: bytes | None = None) -> bool:
-    """Envoie une carte sur Discord, avec la capture d'écran en grande image si on en a une."""
-    if png:
-        embed = dict(embed)
-        embed.pop("thumbnail", None)
-        embed["image"] = {"url": "attachment://carte.png"}
-    payload = {"username": BOT_NAME, "embeds": [embed], "allowed_mentions": {"parse": []}}
+def post_one(embed, pngs=None) -> bool:
+    """Envoie une carte sur Discord. pngs = une capture ou une liste de captures (max 10)."""
+    if isinstance(pngs, bytes):
+        pngs = [pngs]
+    pngs = [p for p in (pngs or []) if p][:10]
+    embeds = [dict(embed)]
+    if pngs:
+        embeds[0].pop("thumbnail", None)
+        embeds[0]["image"] = {"url": "attachment://image0.png"}
+        for k in range(1, len(pngs)):  # images supplémentaires sous la carte principale
+            embeds.append({"color": embed.get("color", 0x5865F2), "image": {"url": f"attachment://image{k}.png"}})
+    payload = {"username": BOT_NAME, "embeds": embeds, "allowed_mentions": {"parse": []}}
     for _ in range(5):
-        if png:
-            r = requests.post(WEBHOOK, timeout=60, files={
-                "payload_json": (None, json.dumps(payload), "application/json"),
-                "files[0]": ("carte.png", png, "image/png")})
+        if pngs:
+            files = {"payload_json": (None, json.dumps(payload), "application/json")}
+            for k, p in enumerate(pngs):
+                files[f"files[{k}]"] = (f"image{k}.png", p, "image/png")
+            r = requests.post(WEBHOOK, timeout=90, files=files)
         else:
             r = requests.post(WEBHOOK, json=payload, timeout=30)
         if r.status_code == 429:
@@ -254,6 +260,40 @@ HERO_JS = r"""
   const rank = (t.match(/global rank\s*#\s*(\d+)\s*\/\s*([\d,]+)/i) || []);
   const top = (t.match(/top\s*\d+\s*%/i) || [''])[0];
   return {name, power, rank: rank[1] ? `#${rank[1]} / ${rank[2]}` : '', top};
+}
+"""
+
+
+SECTIONS_JS = r"""
+() => {
+  const txt = el => (el.innerText || '').trim();
+  const found = {};
+  // Attaques : le panneau de l'onglet "Equipped" (liste des techniques avec leur puissance)
+  const tab = [...document.querySelectorAll('main button')].find(b => /^equipped/i.test(txt(b)));
+  if (tab) {
+    let el = tab;
+    while (el.parentElement && el.parentElement.tagName !== 'MAIN') {
+      el = el.parentElement;
+      const skills = [...el.querySelectorAll('button')].filter(b => /\bMM\b/.test(txt(b)) && b !== tab);
+      if (skills.length >= 2) { el.setAttribute('data-relay-skills', '1'); found.skills = true; break; }
+    }
+  }
+  // Kit : colonne avec "Stat Buffs" + "Gameplay Effects"
+  const h2 = [...document.querySelectorAll('main h2')].find(h => /gameplay effects/i.test(txt(h)));
+  if (h2) {
+    let el = h2, best = null;
+    while (el.parentElement && el.parentElement.tagName !== 'MAIN') {
+      el = el.parentElement;
+      if ([...el.querySelectorAll('button')].some(b => /^stat buffs/i.test(txt(b)))) { best = el; break; }
+    }
+    if (!best) { // pas de bonus de stats : on prend juste le bloc "Gameplay Effects"
+      el = h2;
+      for (let i = 0; i < 3 && el.parentElement; i++) el = el.parentElement;
+      best = el;
+    }
+    best.setAttribute('data-relay-kit', '1'); found.kit = true;
+  }
+  return found;
 }
 """
 
@@ -291,8 +331,16 @@ def unit_sheet(ctx, u):
         page.wait_for_selector("main h1", timeout=60000)
         page.wait_for_timeout(4000)
         info = page.evaluate(HERO_JS)
-        png = snapshot(page, page.locator('[data-relay-hero="1"]')) if info else None
-        return png, info
+        pngs = []
+        if info:
+            pngs.append(snapshot(page, page.locator('[data-relay-hero="1"]')))
+            found = page.evaluate(SECTIONS_JS)
+            if found.get("skills"):
+                pngs.append(snapshot(page, page.locator('[data-relay-skills="1"]')))
+            if found.get("kit"):
+                pngs.append(snapshot(page, page.locator('[data-relay-kit="1"]')))
+        pngs = [p for p in pngs if p]
+        return (pngs or None), info
     except Exception as ex:
         print(f"  fiche indisponible pour {u.get('name')} ({ex.__class__.__name__})")
         return None, None
