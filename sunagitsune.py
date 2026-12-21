@@ -558,42 +558,50 @@ TRANSFERS_JS = r"""
 FEATURED_JS = r"""
 () => {
   const main = document.querySelector('main');
-  const out = {banner: false, featured: null, players: []};
-  // 1) la bannière : la plus grande image affichée ; on cache les boutons posés dessus
-  const imgs = [...main.querySelectorAll('img')].map(i => [i, i.getBoundingClientRect()])
-      .filter(([i, r]) => r.width > 300);
-  imgs.sort((x, y) => y[1].width * y[1].height - x[1].width * x[1].height);
-  if (imgs.length) {
-    const [img, r] = imgs[0];
-    let box = img;
-    for (let k = 0; k < 4 && box.parentElement; k++) {
-      const pr = box.parentElement.getBoundingClientRect();
-      if (pr.height > r.height * 1.6) break;  // on ne remonte pas plus haut que le cadre de la bannière
-      box = box.parentElement;
-    }
-    box.querySelectorAll('button, a, [class*="badge"], [class*="chip"]').forEach(x => x.style.visibility = 'hidden');
-    box.setAttribute('data-relay-banner', '1');
-    out.banner = true;
+  const out = {banner: null, featured: null, players: []};
+  const page = r => ({x: Math.max(0, r.left + scrollX), y: Math.max(0, r.top + scrollY), width: r.width, height: r.height});
+  const hit = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+  // 1) Joueurs en vedette : tous les liens de persos entre le titre "Joueurs en vedette" et le titre suivant
+  let h2 = null; const links = [];
+  for (const el of main.querySelectorAll('h2, a[href*="UnitDetails"]')) {
+    if (el.tagName === 'H2') {
+      if (h2) break;
+      if (/featured|vedette/i.test(el.textContent || '')) h2 = el;
+    } else if (h2) links.push(el);
   }
-  // 2) le bloc "Joueurs en vedette" : titre + cartes (zone à photographier)
-  const h2 = [...main.querySelectorAll('h2')].find(h => /featured|vedette/i.test(h.textContent || ''));
-  if (h2) {
-    let box = h2.nextElementSibling;
-    while (box && !box.querySelector('a[href*="UnitDetails"]') && box.tagName !== 'H2') box = box.nextElementSibling;
-    if (box && box.tagName !== 'H2') {
-      for (const a of box.querySelectorAll('a[href*="UnitDetails"]')) {
-        const item = a.parentElement;
-        let lines = [...a.querySelectorAll('p')].map(p => p.textContent.trim()).filter(Boolean);
-        if (!lines.length) lines = (a.innerText || '').split('\n').map(s => s.trim()).filter(s => s.length > 2);
-        if (!lines.length) lines = [...a.querySelectorAll('img[alt]')].map(i => i.alt.trim()).filter(Boolean);
-        const rate = ((item.innerText || '').match(/\d+(?:[.,]\d+)?\s?%/) || [''])[0];
-        out.players.push({name: lines[0] || '', rate});
-      }
-      const r1 = h2.getBoundingClientRect(), r2 = box.getBoundingClientRect();
-      const x = Math.min(r1.left, r2.left) - 8, y = r1.top - 8;
-      out.featured = {x: Math.max(0, x + scrollX), y: Math.max(0, y + scrollY),
-                      width: Math.max(r1.right, r2.right) - x + 8, height: r2.bottom - y + 16};
+  if (h2 && links.length) {
+    let r = h2.getBoundingClientRect();
+    let L = r.left, T = r.top, R = r.right, B = r.bottom;
+    for (const a of links) {
+      const item = a.parentElement;
+      const ir = item.getBoundingClientRect();
+      L = Math.min(L, ir.left); R = Math.max(R, ir.right); B = Math.max(B, ir.bottom);
+      let lines = [...a.querySelectorAll('p')].map(p => p.textContent.trim()).filter(Boolean);
+      if (!lines.length) lines = (a.innerText || '').split('\n').map(s => s.trim()).filter(s => s.length > 2);
+      if (!lines.length) lines = [...a.querySelectorAll('img[alt]')].map(i => i.alt.trim()).filter(Boolean);
+      const rate = ((item.innerText || '').match(/\d+(?:[.,]\d+)?\s?%/) || [''])[0];
+      out.players.push({name: lines[0] || '', rate});
     }
+    out.featured = page({left: L - 12, top: T - 12, width: R - L + 24, height: B - T + 24});
+  }
+
+  // 2) La bannière : la plus grande image en forme de bannière (large et pas très haute) avant les joueurs
+  const limit = h2 ? h2.getBoundingClientRect().top : Infinity;
+  const cands = [...main.querySelectorAll('img')].map(i => [i, i.getBoundingClientRect()]).filter(([i, r]) =>
+      r.width > 300 && r.height > 60 && r.width / r.height > 2 && r.width / r.height < 5 &&
+      r.bottom <= limit + 5 && getComputedStyle(i).position !== 'fixed');
+  cands.sort((x, y) => y[1].width * y[1].height - x[1].width * x[1].height);
+  if (cands.length) {
+    const [img, r] = cands[0];
+    // on cache les boutons posés sur la bannière (Taux, Simulateur, Payant…)
+    for (const el of main.querySelectorAll('button, a, span, div')) {
+      if (el === img || el.contains(img) || el.querySelector('img') === img) continue;
+      const er = el.getBoundingClientRect();
+      if (er.width < r.width * 0.6 && hit(er, r) && (el.matches('button, a') || el.children.length <= 2 && (el.innerText || '').trim().length < 20))
+        el.style.visibility = 'hidden';
+    }
+    out.banner = page(r);
   }
   return out;
 }
@@ -620,20 +628,22 @@ def banner_post(ctx, b):
         to_display_lang(page)
         page.wait_for_timeout(1500)
         page.evaluate("document.querySelectorAll('main img').forEach(i => i.loading = 'eager')")
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")  # charge toutes les images
+        page.wait_for_timeout(1500)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(1000)
         info = page.evaluate(FEATURED_JS)
+        # le menu du site reste collé en haut : on le cache pour les photos
+        page.evaluate("""() => document.querySelectorAll('body *').forEach(d => {
+            const p = getComputedStyle(d).position;
+            if ((p === 'fixed' || p === 'sticky') && !d.querySelector('main')) { d.style.visibility = 'hidden'; d.setAttribute('data-relay-moved', '1'); } })""")
         pngs = []
-        if info.get("banner"):
-            try:
-                pngs.append(page.locator('[data-relay-banner="1"]').first.screenshot(timeout=15000))
-            except Exception as ex:
-                print(f"  photo de la bannière impossible ({ex.__class__.__name__})")
-        if info.get("featured"):
-            try:
-                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")  # charge toutes les images
-                page.wait_for_timeout(1500)
-                pngs.append(page.screenshot(full_page=True, clip=info["featured"]))
-            except Exception as ex:
-                print(f"  photo des joueurs en vedette impossible ({ex.__class__.__name__})")
+        for key in ("banner", "featured"):
+            if info.get(key):
+                try:
+                    pngs.append(page.screenshot(full_page=True, clip=info[key]))
+                except Exception as ex:
+                    print(f"  photo '{key}' impossible ({ex.__class__.__name__})")
         print(f"  {len(info.get('players', []))} joueur(s) en vedette, {len(pngs)} image(s)")
         return combine(ctx, pngs), info.get("players", [])
     except Exception as ex:
@@ -679,13 +689,13 @@ def update_banner_board(ctx, page, tracker):
 
     # Nouveau format des messages (avec les joueurs en vedette) : on efface une fois les anciens
     # messages du salon pour les reposter proprement.
-    if tracker.state.get("banners_format", 1) < 2:
+    if tracker.state.get("banners_format", 1) < 3:
         print(f"[bannières] nouveau format : suppression des {len(board)} ancien(s) message(s)")
         for bid, info in list(board.items()):
             if not info.get("msg") or delete_message(WEBHOOK_BANNIERES, info["msg"]):
                 del board[bid]
         if not board:
-            tracker.state["banners_format"] = 2
+            tracker.state["banners_format"] = 3
         tracker.save()
 
     # 1) bannières en cours sur le site
