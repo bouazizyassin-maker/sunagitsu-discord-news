@@ -65,7 +65,7 @@ NEWS_JS = r"""
 
 UNITS_JS = r"""
 () => {
-  const WEEKDAY = /^\s*(\d{1,2})\s*\n?\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/;
+  const WEEKDAY = /^\s*(\d{1,2})\s*\n?\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i;
   const clean = s => (s || '').trim();
   // Persos "Coming Soon" (cartes sans lien, avec une image nommée)
   const coming = [];
@@ -180,7 +180,7 @@ UNIT_STYLE = {
 
 def unit_embed(u, kind):
     label, color = UNIT_STYLE[kind]
-    desc = u["title"] + (f"\n📅 {fr_month_date(u['date'])}" if u.get("date") else "")
+    desc = u["title"] + (f"\n🗓️ Sortie : {fr_month_date(u['date'])}" if u.get("date") else "")
     e = {
         "author": {"name": label},
         "title": (u["name"] or "Perso")[:256],
@@ -267,7 +267,7 @@ HERO_JS = r"""
   }
   hero.setAttribute('data-relay-hero', '1');
   const t = hero.innerText.replace(/\s+/g, ' ');
-  const power = (t.match(/(?:overall power|puissance totale).*?(\d{1,3}(?:[,\s\u202f\u00a0]\d{3}){1,3})/i) || [])[1] || '';
+  const power = (t.match(/(?:overall power|puissance totale).*?(\d{1,3}(?:,\d{3})+|\d{1,3}(?:[\s\u202f\u00a0]\d{3})+)/i) || [])[1] || '';
   const rank = (t.match(/(?:global rank|rang global)\s*#\s*(\d+)\s*\/\s*(\d[\d,\s\u202f\u00a0]*\d)/i) || []);
   const top = (t.match(/top\s*\d+\s*%/i) || [''])[0];
   return {name, power, rank: rank[1] ? `#${rank[1]} / ${rank[2]}` : '', top};
@@ -348,20 +348,32 @@ el => Promise.all([...el.querySelectorAll('img')].map(i => i.complete ? 1 :
 
 def snapshot(page, locator) -> bytes | None:
     """Capture d'écran d'un élément de la page (bannière, carte de perso…)."""
+    size = page.viewport_size
     try:
         if locator.count() == 0:
             return None
         el = locator.first
         el.scroll_into_view_if_needed(timeout=10000)
         el.evaluate(EXPAND_JS)
-        page.wait_for_timeout(800)
+        # Fenêtre très haute le temps de la photo : tout l'élément est "à l'écran", donc les
+        # effets qui n'apparaissent (en animation) qu'une fois visibles s'affichent tous.
+        h = el.evaluate("e => Math.ceil(e.getBoundingClientRect().height)")
+        page.set_viewport_size({"width": size["width"], "height": min(max(size["height"], h + 400), 8000)})
+        el.evaluate("e => e.scrollIntoView({block: 'center'})")
+        page.mouse.wheel(0, 1)  # petit défilement pour réveiller les animations "à l'apparition"
+        page.wait_for_timeout(1800)
         el.evaluate(WAIT_IMAGES_JS)
         page.wait_for_timeout(500)
-        png = el.screenshot(timeout=15000)
+        png = el.screenshot(timeout=20000, animations="disabled")
         return png if len(png) < 9 * 1024 * 1024 else None
     except Exception as ex:  # pas de capture : on postera sans
         print(f"  capture impossible ({ex.__class__.__name__})")
         return None
+    finally:
+        try:
+            page.set_viewport_size(size)
+        except Exception:
+            pass
 
 
 LANG_NAMES = {"FR": "Français", "EN": "English"}
@@ -522,7 +534,9 @@ class Tracker:
         self.state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
         if self.state.get("version", 1) < 2:
             self.state.pop("coming", None)  # nouveau format des persos "Coming Soon"
-            self.state["version"] = 2
+        if self.state.get("version", 1) < 3:
+            self.state.pop("reworks", None)  # la date des reworks inclut maintenant le jour
+        self.state["version"] = 3
 
     def to_post(self, key, items):
         """items = [(id, élément)] du plus ancien au plus récent. Renvoie ceux à poster."""
