@@ -217,7 +217,7 @@ def unit_embed(u, kind):
     if u.get("url"):
         e["url"] = u["url"]
     if u.get("image"):
-        e["thumbnail"] = {"url": u["image"]}
+        e["image"] = {"url": u["image"]}
     return e
 
 
@@ -238,7 +238,7 @@ def event_embed(ev):
         "footer": {"text": "sunagitsunedt.com · heures de Paris"},
     }
     if ev.get("image"):
-        e["thumbnail"] = {"url": ev["image"]}
+        e["image"] = {"url": ev["image"]}
     return e
 
 
