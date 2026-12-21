@@ -20,13 +20,14 @@ from playwright.sync_api import sync_playwright
 
 # ======================= RÉGLAGES =======================
 SITE = "https://sunagitsunedt.com"
-BOT_NAME = "NT Mouss"
+BOT_NAME = "Sunagitsune DT"
 
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
 POST_NEW_UNITS = True     # nouveaux persos (page Units)
 POST_REWORKS = True       # persos retravaillés / ajustés (filtre "Reworked" de la page Units)
 POST_COMING_SOON = True   # persos à venir ("Coming Soon" de la page Units)
+BATCH_SIZE = 10           # au-delà de 10 reworks d'un coup : un seul message récapitulatif (les nouveaux persos restent un par un)
 POST_RATE_UP = True       # actus de recrutement : ajouter la photo des persos en rate up (page de l'annonce)
 LANGUE = "FR"             # langue des images et des titres postés : "FR" ou "EN"
 POST_UNIT_SHEET = True    # pour les persos : capture de leur fiche (page UnitDetails) au lieu de la petite carte
@@ -40,6 +41,7 @@ TEST_MODE = os.environ.get("TEST_MODE", "").lower() == "true"
 STATE_FILE = Path(__file__).with_name("state.json")
 KEEP_IDS = 1000
 MAX_NEW_PER_RUN = 40
+MAX_NEW = {"reworks": 150, "units": 60}  # au-delà, on suppose un changement du site et on ne poste pas
 COLORS = {
     "Transfers": 0xF1C40F, "Events": 0x3498DB, "Important": 0xE74C3C,
     "Shop": 0x9B59B6, "Maintenance": 0x95A5A6, "Update": 0x2ECC71,
@@ -103,6 +105,8 @@ UNITS_JS = r"""
     const hl = header ? header.innerText.split('\n').map(clean).filter(Boolean) : [];
     const day = hl[0] || '';
     const tag = hl.find(t => /^(new|rework)/i.test(t)) || '';
+    const gkey = header ? (day + ' ' + month).trim() : '';
+    if (header) group.setAttribute('data-relay-day', gkey);
     let lines = [...a.querySelectorAll('p')].map(p => clean(p.textContent)).filter(Boolean);
     if (!lines.length) lines = (a.innerText || '').split('\n').map(clean).filter(s => s.length > 3);
     if (!lines.length) lines = [...a.querySelectorAll('img[alt]')].map(i => clean(i.alt)).filter(Boolean);
@@ -111,7 +115,7 @@ UNITS_JS = r"""
     const uid = (a.href.match(/id=([^&]+)/) || [, a.href])[1];
     list.push({uid, name: lines[0] || clean(a.getAttribute('aria-label') || a.title || ''),
                title: lines[1] || '', url: a.href, image: img ? img.src : null,
-               date: [day, month].filter(Boolean).join(' '), tag});
+               date: [day, month].filter(Boolean).join(' '), tag, gkey});
   }
   return {coming, list};
 }
@@ -544,22 +548,38 @@ def unit_sheet(ctx, u):
         page.close()
 
 
+MIN_RATIO = 1.45  # largeur / hauteur minimale : Discord affiche alors l'image sur toute la largeur de la carte
+
+
 def combine(ctx, pngs):
-    """Une seule image : la fiche en haut, puis attaques (gauche) et kit (droite)."""
-    if not pngs or len(pngs) == 1:
+    """Assemble plusieurs captures en une seule image, assez large pour que toutes les cartes
+    Discord soient alignées. 3 captures (fiche, attaques, kit) : fiche + attaques à gauche, kit à droite.
+    2 captures (bannière + rate up) : l'une sous l'autre."""
+    pngs = [p for p in (pngs or []) if p]
+    if len(pngs) <= 1:
         return pngs[0] if pngs else None
     import base64
     uri = lambda p: "data:image/png;base64," + base64.b64encode(p).decode()
-    bottom = "".join(f'<img src="{uri(p)}" style="width:calc({100 // len(pngs[1:])}% - 8px)">' for p in pngs[1:])
+    img = lambda p: f'<img src="{uri(p)}" style="width:100%;display:block">'
+    if len(pngs) >= 3:
+        inner = (f'<div style="display:flex;gap:16px;align-items:flex-start">'
+                 f'<div style="flex:2;display:flex;flex-direction:column;gap:16px">{img(pngs[0])}{img(pngs[1])}</div>'
+                 f'<div style="flex:1;display:flex;flex-direction:column;gap:16px">{"".join(img(p) for p in pngs[2:])}</div>'
+                 f'</div>')
+    else:
+        inner = f'<div style="display:flex;flex-direction:column;gap:16px">{"".join(img(p) for p in pngs)}</div>'
     html = f"""<html><body style="margin:0;background:#0f1115">
-      <div style="padding:16px">
-        <img src="{uri(pngs[0])}" style="width:100%;display:block">
-        <div style="display:flex;gap:16px;margin-top:16px;align-items:flex-start">{bottom}</div>
+      <div id="wrap" style="display:flex;justify-content:center">
+        <div id="inner" style="width:1600px;padding:16px;box-sizing:border-box">{inner}</div>
       </div></body></html>"""
-    page = ctx.browser.new_page(viewport={"width": 1100, "height": 600}, device_scale_factor=1.5)
+    page = ctx.browser.new_page(viewport={"width": 1600, "height": 900}, device_scale_factor=1)
     try:
         page.set_content(html)
         page.wait_for_function("[...document.images].every(i => i.complete)", timeout=15000)
+        h = page.evaluate("document.getElementById('inner').offsetHeight")
+        width = max(1600, int(h * MIN_RATIO))  # trop haute : on élargit le fond (image centrée)
+        page.set_viewport_size({"width": width, "height": 900})
+        page.evaluate(f"document.getElementById('wrap').style.width = '{width}px'")
         return page.screenshot(full_page=True, type="jpeg", quality=90)
     except Exception as ex:
         print(f"  assemblage impossible ({ex.__class__.__name__}), images envoyées séparément")
@@ -600,7 +620,7 @@ class Tracker:
             if i not in seen_set:
                 seen_set.add(i)
                 new.append((i, it))
-        if len(new) > MAX_NEW_PER_RUN:
+        if len(new) > MAX_NEW.get(key, MAX_NEW_PER_RUN):
             print(f"[{key}] {len(new)} nouveautés d'un coup : mémorisées sans être postées.")
             self.mark(key, [i for i, _ in new])
             return []
@@ -614,6 +634,7 @@ class Tracker:
         seen = self.state.setdefault(key, [])
         seen.extend(ids)
         self.state[key] = seen[-KEEP_IDS:]
+        self.save()
 
     def save(self):
         if not TEST_MODE:
@@ -745,7 +766,42 @@ def main():
                 page.get_by_role("button", name="Reworked", exact=True).click()
                 page.wait_for_timeout(5000)
                 rws = page.evaluate(UNITS_JS)["list"]
+                seen_rw = set(tracker.state.get("reworks") or [])
+                for _ in range(6):  # grosse vague de reworks : on clique "Load More" jusqu'à retrouver du connu
+                    if not seen_rw or any(f"rw|{u['uid']}|{u['date']}" in seen_rw for u in rws):
+                        break
+                    more = page.get_by_role("button", name=re.compile("Load More", re.I))
+                    if more.count() == 0:
+                        break
+                    more.first.click()
+                    page.wait_for_timeout(4000)
+                    rws = page.evaluate(UNITS_JS)["list"]
                 new_rw = tracker.to_post("reworks", [(f"rw|{u['uid']}|{u['date']}", u) for u in reversed(rws)])
+
+            def batch_post(key, new):
+                """Grosse vague : une photo de la liste (groupée par jour) + les noms, en un seul message."""
+                to_display_lang(page)
+                days = list(dict.fromkeys(u["gkey"] for _, u in new if u.get("gkey")))
+                pngs = [snapshot(page, page.locator(f'[data-relay-day="{d}"]')) for d in days[:9]]
+                back_to_english(page)
+                label, color = UNIT_STYLE[key]
+                what = "persos retravaillés" if key == "reworks" else "nouveaux persos"
+                lines = [f"• **{u['name']}**" + (f" — {u['title']}" if u["title"] else "") for _, u in new]
+                dates = ", ".join(fr_month_date(d) for d in days)
+                embed = {
+                    "author": {"name": label},
+                    "title": f"{len(new)} {what}",
+                    "url": f"{SITE}/Units",
+                    "description": ((f"🗓️ {dates}\n\n" if dates else "") + "\n".join(lines))[:4000],
+                    "color": color,
+                    "footer": {"text": "sunagitsunedt.com"},
+                }
+                if post_one(embed, [x for x in pngs if x]):
+                    tracker.mark(key, [i for i, _ in new])
+
+            if len(new_rw) > BATCH_SIZE:  # le filtre "Reworked" est encore actif
+                batch_post("reworks", new_rw)
+                new_rw = []
 
             # Vignettes (petite carte de la liste, comme sur le site) — vue compacte, en français
             thumbs = {}
