@@ -677,6 +677,17 @@ def update_banner_board(ctx, page, tracker):
     board = tracker.state.setdefault("banners", {})
     now = int(time.time())
 
+    # Nouveau format des messages (avec les joueurs en vedette) : on efface une fois les anciens
+    # messages du salon pour les reposter proprement.
+    if tracker.state.get("banners_format", 1) < 2:
+        print(f"[bannières] nouveau format : suppression des {len(board)} ancien(s) message(s)")
+        for bid, info in list(board.items()):
+            if not info.get("msg") or delete_message(WEBHOOK_BANNIERES, info["msg"]):
+                del board[bid]
+        if not board:
+            tracker.state["banners_format"] = 2
+        tracker.save()
+
     # 1) bannières en cours sur le site
     page.goto(f"{SITE}/Transfers", wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(2000)
