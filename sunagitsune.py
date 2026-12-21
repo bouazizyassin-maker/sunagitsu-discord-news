@@ -18,13 +18,14 @@ from playwright.sync_api import sync_playwright
 
 # ======================= RÉGLAGES =======================
 SITE = "https://sunagitsunedt.com"
-BOT_NAME = "NT Mouss"
+BOT_NAME = "Sunagitsune DT"
 
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
 POST_NEW_UNITS = True     # nouveaux persos (page Units)
 POST_REWORKS = True       # persos retravaillés / ajustés (filtre "Reworked" de la page Units)
 POST_COMING_SOON = True   # persos à venir ("Coming Soon" de la page Units)
+POST_UNIT_SHEET = True    # pour les persos : capture de leur fiche (page UnitDetails) au lieu de la petite carte
 
 # Catégories d'actus à ignorer, par ex. {"Shop", "Maintenance"}
 SKIP_NEWS_CATEGORIES: set[str] = set()
@@ -236,6 +237,27 @@ def post_one(embed, png: bytes | None = None) -> bool:
     return False
 
 
+HERO_JS = r"""
+() => {
+  const h1 = document.querySelector('main h1');
+  if (!h1) return null;
+  const name = h1.textContent.trim();
+  let hero = h1;
+  while (hero.parentElement && hero.parentElement.tagName !== 'MAIN') {
+    hero = hero.parentElement;
+    const hasCard = [...hero.querySelectorAll('img[alt]')].some(i => i.alt.trim() === name);
+    if (hasCard && /overall power/i.test(hero.innerText)) break;
+  }
+  hero.setAttribute('data-relay-hero', '1');
+  const t = hero.innerText.replace(/\s+/g, ' ');
+  const power = (t.match(/overall power.*?(\d{1,3}(?:,\d{3}){1,3})/i) || [])[1] || '';
+  const rank = (t.match(/global rank\s*#\s*(\d+)\s*\/\s*([\d,]+)/i) || []);
+  const top = (t.match(/top\s*\d+\s*%/i) || [''])[0];
+  return {name, power, rank: rank[1] ? `#${rank[1]} / ${rank[2]}` : '', top};
+}
+"""
+
+
 WAIT_IMAGES_JS = """
 el => Promise.all([...el.querySelectorAll('img')].map(i => i.complete ? 1 :
     new Promise(r => { i.addEventListener('load', r); i.addEventListener('error', r); setTimeout(r, 6000); })))
@@ -257,6 +279,25 @@ def snapshot(page, locator) -> bytes | None:
     except Exception as ex:  # pas de capture : on postera sans
         print(f"  capture impossible ({ex.__class__.__name__})")
         return None
+
+
+def unit_sheet(ctx, u):
+    """Ouvre la fiche du perso et renvoie (capture du haut de la fiche, infos texte)."""
+    if not u.get("url"):
+        return None, None
+    page = ctx.new_page()
+    try:
+        page.goto(u["url"], wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector("main h1", timeout=60000)
+        page.wait_for_timeout(4000)
+        info = page.evaluate(HERO_JS)
+        png = snapshot(page, page.locator('[data-relay-hero="1"]')) if info else None
+        return png, info
+    except Exception as ex:
+        print(f"  fiche indisponible pour {u.get('name')} ({ex.__class__.__name__})")
+        return None, None
+    finally:
+        page.close()
 
 
 class Tracker:
@@ -326,8 +367,9 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page(locale="en-US", timezone_id="Europe/Paris",
-                                viewport={"width": 1280, "height": 1000}, device_scale_factor=2)
+        ctx = browser.new_context(locale="en-US", timezone_id="Europe/Paris",
+                                  viewport={"width": 1280, "height": 1000}, device_scale_factor=2)
+        page = ctx.new_page()
 
         def open_page(path, selector):
             page.goto(f"{SITE}/{path}", wait_until="domcontentloaded", timeout=60000)
@@ -382,16 +424,30 @@ def main():
                 except Exception:
                     print("  bouton 'Large cards' introuvable : persos postés sans grande image")
 
-                def unit_png(u):
-                    return snapshot(page, page.locator(f'main a[href*="id={u["uid"]}"]'))
+                def send_units(key, new):
+                    for i, u in new:
+                        png, info = unit_sheet(ctx, u) if POST_UNIT_SHEET else (None, None)
+                        if not png:  # pas de fiche : on prend la grande carte de la liste
+                            png = snapshot(page, page.locator(f'main a[href*="id={u["uid"]}"]'))
+                        embed = unit_embed(u, key)
+                        if info and info.get("power"):
+                            extra = f"\n⚡ Puissance : **{info['power']}**"
+                            if info.get("top"):
+                                extra += f" ({info['top']})"
+                            if info.get("rank"):
+                                extra += f"\n🏅 Rang global : **{info['rank']}**"
+                            embed["description"] = (embed["description"] + extra)[:4000]
+                        if not post_one(embed, png):
+                            break
+                        tracker.mark(key, [i])
 
                 if new_rw:
-                    send_all(tracker, "reworks", new_rw, lambda u: unit_embed(u, "reworks"), unit_png)
+                    send_units("reworks", new_rw)
                 if new_units:
                     if POST_REWORKS:  # on enlève le filtre "Reworked" pour revoir les nouveautés
                         page.get_by_role("button", name="Reworked", exact=True).click()
                         page.wait_for_timeout(5000)
-                    send_all(tracker, "units", new_units, lambda u: unit_embed(u, "units"), unit_png)
+                    send_units("units", new_units)
 
         browser.close()
 
