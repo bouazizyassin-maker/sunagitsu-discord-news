@@ -7,6 +7,8 @@ Les éléments déjà postés sont mémorisés dans state.json.
 """
 
 import hashlib
+import re
+from datetime import datetime
 import json
 import os
 import sys
@@ -25,6 +27,7 @@ POST_EVENTS = True        # events (page Events)
 POST_NEW_UNITS = True     # nouveaux persos (page Units)
 POST_REWORKS = True       # persos retravaillés / ajustés (filtre "Reworked" de la page Units)
 POST_COMING_SOON = True   # persos à venir ("Coming Soon" de la page Units)
+LANGUE = "FR"             # langue des images et des titres postés : "FR" ou "EN"
 POST_UNIT_SHEET = True    # pour les persos : capture de leur fiche (page UnitDetails) au lieu de la petite carte
 
 # Catégories d'actus à ignorer, par ex. {"Shop", "Maintenance"}
@@ -70,6 +73,7 @@ UNITS_JS = r"""
   if (csH2) {
     let sec = csH2;
     for (let i = 0; i < 6 && sec && !sec.querySelector('img[alt]:not([alt=""])'); i++) sec = sec.parentElement;
+    if (sec) sec.setAttribute('data-relay-soon-block', '1');
     if (sec) for (const img of sec.querySelectorAll('img[alt]:not([alt=""])')) {
       let card = img;
       for (let i = 0; i < 5 && card && !card.querySelector('p'); i++) card = card.parentElement;
@@ -113,7 +117,7 @@ UNITS_JS = r"""
 """
 
 EVENTS_JS = r"""
-() => [...document.querySelectorAll('main h3')].map(h3 => {
+() => [...document.querySelectorAll('main h3')].map((h3, idx) => {
   const clean = s => (s || '').trim();
   let card = h3.closest('a');
   if (!card) {
@@ -134,7 +138,7 @@ EVENTS_JS = r"""
   const category = clean(prev && prev.tagName === 'P' ? prev.innerText : '') || 'Event';
   const img = [...card.querySelectorAll('img')].find(i => i.src && i.src.startsWith('http'));
   const url = card.tagName === 'A' ? card.href : null;
-  return {id: url || ('ev|' + clean(h3.innerText) + '|' + (dates[0] || '')),
+  return {idx, id: url || ('ev|' + clean(h3.innerText) + '|' + (dates[0] || '')),
           title: clean(h3.innerText), category, start: dates[0] || '', end: dates[1] || '',
           section, url, image: img ? img.src : null};
 })
@@ -155,11 +159,11 @@ def news_embed(n):
     for s in n["subs"][:8]:
         desc.append(f"• {s}")
     e = {
-        "author": {"name": f"📰 {n['category'].title() or 'News'}"},
+        "author": {"name": f"📰 {n.get('category_show') or n['category'].title() or 'News'}"},
         "title": n["title"][:256],
         "url": f"{SITE}/News",
         "description": "\n".join(desc)[:4000],
-        "color": COLORS.get(n["category"].title(), 0x5865F2),
+        "color": COLORS.get(n.get("category_en", n["category"]).title(), 0x5865F2),
         "footer": {"text": f"sunagitsunedt.com · {n['date']}"},
     }
     if n.get("image"):
@@ -176,7 +180,7 @@ UNIT_STYLE = {
 
 def unit_embed(u, kind):
     label, color = UNIT_STYLE[kind]
-    desc = u["title"] + (f"\n📅 {u['date']}" if u.get("date") else "")
+    desc = u["title"] + (f"\n📅 {fr_month_date(u['date'])}" if u.get("date") else "")
     e = {
         "author": {"name": label},
         "title": (u["name"] or "Perso")[:256],
@@ -194,13 +198,13 @@ def unit_embed(u, kind):
 def event_embed(ev):
     desc = []
     if ev["start"]:
-        desc.append(f"▶️ Début : {ev['start']}")
+        desc.append(f"▶️ Début : {fr_event_date(ev['start'])}")
     if ev["end"]:
-        desc.append(f"⏹️ Fin : {ev['end']}")
+        desc.append(f"⏹️ Fin : {fr_event_date(ev['end'])}")
     if ev["section"]:
         desc.append(f"📌 {ev['section']}")
     e = {
-        "author": {"name": f"🏆 {ev['category'].title()}"},
+        "author": {"name": f"🏆 {ev.get('category_show') or ev['category'].title()}"},
         "title": ev["title"][:256],
         "url": ev["url"] or f"{SITE}/Events",
         "description": "\n".join(desc),
@@ -212,24 +216,30 @@ def event_embed(ev):
     return e
 
 
-def post_one(embed, pngs=None) -> bool:
-    """Envoie une carte sur Discord. pngs = une capture ou une liste de captures (max 10)."""
+def post_one(embed, pngs=None, thumb=None) -> bool:
+    """Envoie une carte sur Discord. pngs = une capture ou une liste de captures (max 10).
+    thumb = petite image affichée en haut à droite de la carte."""
     if isinstance(pngs, bytes):
         pngs = [pngs]
-    pngs = [p for p in (pngs or []) if p][:10]
+    pngs = [p for p in (pngs or []) if p][:9]
     embeds = [dict(embed)]
+    names = []
     if pngs:
         embeds[0].pop("thumbnail", None)
         names = [f"image{k}.jpg" if p[:2] == b"\xff\xd8" else f"image{k}.png" for k, p in enumerate(pngs)]
         embeds[0]["image"] = {"url": f"attachment://{names[0]}"}
         for k in range(1, len(pngs)):  # images supplémentaires sous la carte principale
             embeds.append({"color": embed.get("color", 0x5865F2), "image": {"url": f"attachment://{names[k]}"}})
+    uploads = list(zip(names, pngs))
+    if thumb:
+        embeds[0]["thumbnail"] = {"url": "attachment://vignette.png"}
+        uploads.append(("vignette.png", thumb))
     payload = {"username": BOT_NAME, "embeds": embeds, "allowed_mentions": {"parse": []}}
     for _ in range(5):
-        if pngs:
+        if uploads:
             files = {"payload_json": (None, json.dumps(payload), "application/json")}
-            for k, p in enumerate(pngs):
-                files[f"files[{k}]"] = (names[k], p, "image/jpeg" if names[k].endswith(".jpg") else "image/png")
+            for k, (name, p) in enumerate(uploads):
+                files[f"files[{k}]"] = (name, p, "image/jpeg" if name.endswith(".jpg") else "image/png")
             r = requests.post(WEBHOOK, timeout=90, files=files)
         else:
             r = requests.post(WEBHOOK, json=payload, timeout=30)
@@ -253,12 +263,12 @@ HERO_JS = r"""
   while (hero.parentElement && hero.parentElement.tagName !== 'MAIN') {
     hero = hero.parentElement;
     const hasCard = [...hero.querySelectorAll('img[alt]')].some(i => i.alt.trim() === name);
-    if (hasCard && /overall power/i.test(hero.innerText)) break;
+    if (hasCard && /overall power|puissance totale/i.test(hero.innerText)) break;
   }
   hero.setAttribute('data-relay-hero', '1');
   const t = hero.innerText.replace(/\s+/g, ' ');
-  const power = (t.match(/overall power.*?(\d{1,3}(?:,\d{3}){1,3})/i) || [])[1] || '';
-  const rank = (t.match(/global rank\s*#\s*(\d+)\s*\/\s*([\d,]+)/i) || []);
+  const power = (t.match(/(?:overall power|puissance totale).*?(\d{1,3}(?:[,\s\u202f\u00a0]\d{3}){1,3})/i) || [])[1] || '';
+  const rank = (t.match(/(?:global rank|rang global)\s*#\s*(\d+)\s*\/\s*(\d[\d,\s\u202f\u00a0]*\d)/i) || []);
   const top = (t.match(/top\s*\d+\s*%/i) || [''])[0];
   return {name, power, rank: rank[1] ? `#${rank[1]} / ${rank[2]}` : '', top};
 }
@@ -270,22 +280,22 @@ SECTIONS_JS = r"""
   const txt = el => (el.innerText || '').trim();
   const found = {};
   // Attaques : le panneau de l'onglet "Equipped" (liste des techniques avec leur puissance)
-  const tab = [...document.querySelectorAll('main button, main [role=button], main [role=tab]')].find(b => /^equipped/i.test(txt(b)));
+  const tab = [...document.querySelectorAll('main button, main [role=button], main [role=tab]')].find(b => /^(equipped|équipé)/i.test(txt(b)));
   if (tab) {
     let el = tab;
     while (el.parentElement && el.parentElement.tagName !== 'MAIN') {
       el = el.parentElement;
-      const skills = [...el.querySelectorAll('button, [role=button]')].filter(b => /\bMM\b/.test(txt(b)) && b !== tab);
+      const skills = [...el.querySelectorAll('button, [role=button]')].filter(b => /(\bMM\b|PUISS)/.test(txt(b)) && b !== tab);
       if (skills.length >= 2) { el.setAttribute('data-relay-skills', '1'); found.skills = true; break; }
     }
   }
   // Kit : colonne avec "Stat Buffs" + "Gameplay Effects"
-  const h2 = [...document.querySelectorAll('main h2')].find(h => /gameplay effects/i.test(txt(h)));
+  const h2 = [...document.querySelectorAll('main h2')].find(h => /gameplay effects|effets en match/i.test(txt(h)));
   if (h2) {
     let el = h2, best = null;
     while (el.parentElement && el.parentElement.tagName !== 'MAIN') {
       el = el.parentElement;
-      if ([...el.querySelectorAll('button, [role=button], [role=tab]')].some(b => /^stat buffs/i.test(txt(b)))) { best = el; break; }
+      if ([...el.querySelectorAll('button, [role=button], [role=tab]')].some(b => /^(stat buffs|bonus de param)/i.test(txt(b)))) { best = el; break; }
     }
     if (!best) { // pas de bonus de stats : on prend juste le bloc "Gameplay Effects"
       el = h2;
@@ -301,11 +311,30 @@ SECTIONS_JS = r"""
 
 EXPAND_JS = """
 el => {
-  for (const d of [el, ...el.querySelectorAll('*')]) {
-    const oy = getComputedStyle(d).overflowY;
-    if (d.scrollHeight > d.clientHeight + 2 && /(auto|scroll|hidden)/.test(oy)) {
-      d.style.maxHeight = 'none'; d.style.height = 'auto'; d.style.overflow = 'visible';
+  // 1) les barres collées (sticky / fixed) recouvrent le bas de la capture : on les cache
+  for (const d of document.querySelectorAll('body *')) {
+    const pos = getComputedStyle(d).position;
+    if (pos !== 'fixed' && pos !== 'sticky') continue;
+    if (d.contains(el)) { d.style.position = 'static'; d.setAttribute('data-relay-moved', '1'); }
+    else if (!el.contains(d)) { d.style.visibility = 'hidden'; d.setAttribute('data-relay-moved', '1'); }
+  }
+  // 2) on déplie les zones à défilement (plusieurs passes : déplier l'une agrandit l'autre)
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    for (const d of [el, ...el.querySelectorAll('*')]) {
+      const cs = getComputedStyle(d);
+      if (d.scrollHeight > d.clientHeight + 2 && /(auto|scroll|hidden|overlay)/.test(cs.overflowY + ' ' + cs.overflow)) {
+        d.style.maxHeight = 'none'; d.style.height = 'auto'; d.style.overflow = 'visible';
+        changed = true;
+      }
     }
+    for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      if (cs.maxHeight !== 'none' || /(auto|scroll|hidden)/.test(cs.overflowY)) {
+        a.style.maxHeight = 'none'; a.style.overflow = 'visible';
+      }
+    }
+    if (!changed) break;
   }
 }
 """
@@ -335,6 +364,103 @@ def snapshot(page, locator) -> bytes | None:
         return None
 
 
+LANG_NAMES = {"FR": "Français", "EN": "English"}
+LANG_BUTTON = re.compile(r"^\s*(EN|FR|JA|ES|AR|ID|ZH)\s*$")
+
+
+def set_lang(page, code):
+    """Change la langue du site (le texte change, la page et ses repères restent)."""
+    try:
+        # on remet les barres cachées pendant les captures (le bouton de langue est dedans)
+        page.evaluate("""() => document.querySelectorAll('[data-relay-moved]').forEach(d => {
+            d.style.visibility = ''; d.style.position = ''; d.removeAttribute('data-relay-moved'); })""")
+        btn = page.get_by_role("button").filter(has_text=LANG_BUTTON).first
+        if btn.count() == 0 or btn.inner_text().strip().upper() == code:
+            return
+        btn.click()
+        page.get_by_role("button", name=re.compile(LANG_NAMES[code])).first.click(timeout=5000)
+        page.wait_for_timeout(2500)
+    except Exception as ex:
+        print(f"  changement de langue impossible ({ex.__class__.__name__})")
+
+
+def to_display_lang(page):
+    if LANGUE == "FR":
+        set_lang(page, "FR")
+
+
+def back_to_english(page):
+    if LANGUE == "FR":
+        set_lang(page, "EN")  # le site mémorise la langue : on remet l'anglais pour la détection
+
+
+MONTHS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+             "septembre", "octobre", "novembre", "décembre"]
+MONTHS_EN = ["January", "February", "March", "April", "May", "June", "July", "August",
+             "September", "October", "November", "December"]
+
+
+def fr_month_date(text):
+    """'1 January 2027' -> '1 janvier 2027'"""
+    if LANGUE != "FR" or not text:
+        return text
+    for en, fr in zip(MONTHS_EN, MONTHS_FR):
+        text = text.replace(en, fr)
+    return text
+
+
+def fr_event_date(text):
+    """'Dec 17, 08:00 AM' -> '17 décembre à 08h00'"""
+    if LANGUE != "FR" or not text:
+        return text
+    try:
+        d = datetime.strptime(text.replace("\u202f", " "), "%b %d, %I:%M %p")
+        return f"{d.day} {MONTHS_FR[d.month - 1]} à {d.hour:02d}h{d.minute:02d}"
+    except ValueError:
+        return text
+
+
+CARD_RECT_JS = r"""
+a => {
+  a.scrollIntoView({block: 'center'});
+  let group = a, header = null;
+  for (let i = 0; i < 5 && group.parentElement; i++) {
+    group = group.parentElement;
+    const first = group.firstElementChild;
+    if (first && !first.contains(a) && /^\s*\d{1,2}\b/.test(first.innerText || '')) { header = first; break; }
+  }
+  const r = a.getBoundingClientRect();
+  let x1 = r.left, y1 = r.top, x2 = r.right, y2 = r.bottom;
+  if (header) {  // on ajoute le jour au-dessus de la carte
+    const h = header.getBoundingClientRect();
+    const hx = Math.max(h.left, r.left - 40);
+    x1 = Math.min(x1, hx); y1 = Math.min(y1, h.top);
+    x2 = Math.max(x2, Math.min(h.right, hx + Math.max(r.width, 80)));
+  }
+  const pad = 4;
+  return {x: Math.max(0, x1 - pad), y: Math.max(0, y1 - pad), width: x2 - x1 + 2 * pad, height: y2 - y1 + 2 * pad};
+}
+"""
+
+
+def card_thumb(page, uid):
+    """Petite carte du perso telle qu'elle apparaît dans la liste Units (vue compacte)."""
+    try:
+        loc = page.locator(f'main a[href*="id={uid}"]').first
+        if loc.count() == 0:
+            return None
+        rect = loc.evaluate(CARD_RECT_JS)
+        page.wait_for_timeout(700)
+        loc.evaluate(WAIT_IMAGES_JS)
+        rect = loc.evaluate(CARD_RECT_JS)
+        if rect["width"] < 10 or rect["height"] < 10:
+            return None
+        return page.screenshot(clip=rect)
+    except Exception as ex:
+        print(f"  vignette impossible ({ex.__class__.__name__})")
+        return None
+
+
 def unit_sheet(ctx, u):
     """Ouvre la fiche du perso et renvoie (capture du haut de la fiche, infos texte)."""
     if not u.get("url"):
@@ -344,11 +470,13 @@ def unit_sheet(ctx, u):
         page.goto(u["url"], wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector("main h1", timeout=60000)
         page.wait_for_timeout(4000)
+        set_lang(page, "EN")
         info = page.evaluate(HERO_JS)
         pngs = []
         if info:
-            pngs.append(snapshot(page, page.locator('[data-relay-hero="1"]')))
             found = page.evaluate(SECTIONS_JS)
+            to_display_lang(page)
+            pngs.append(snapshot(page, page.locator('[data-relay-hero="1"]')))
             if found.get("skills"):
                 pngs.append(snapshot(page, page.locator('[data-relay-skills="1"]')))
             if found.get("kit"):
@@ -359,6 +487,7 @@ def unit_sheet(ctx, u):
         print(f"  fiche indisponible pour {u.get('name')} ({ex.__class__.__name__})")
         return None, None
     finally:
+        back_to_english(page)
         page.close()
 
 
@@ -461,6 +590,7 @@ def main():
             page.goto(f"{SITE}/{path}", wait_until="domcontentloaded", timeout=60000)
             page.wait_for_selector(selector, timeout=60000)
             page.wait_for_timeout(4000)  # laisse le contenu finir de charger
+            set_lang(page, "EN")  # le repérage des nouveautés se fait toujours en anglais
 
         # ----- News : capture de la carte complète (bannière, titre, dates)
         if POST_NEWS:
@@ -469,14 +599,35 @@ def main():
             news = [n for n in page.evaluate(NEWS_JS) if n["title"] and n["category"].upper() not in skip]
             news.reverse()  # le site affiche le plus récent en premier
             new = tracker.to_post("news", [(news_id(n), n) for n in news])
+            if new and LANGUE == "FR":
+                to_display_lang(page)
+                fr = {n["idx"]: n for n in page.evaluate(NEWS_JS)}  # mêmes actus, textes en français
+                for _, n in new:
+                    t = fr.get(n["idx"])
+                    if t and t["title"]:
+                        n["category_en"] = n["category"]
+                        n["title"], n["category_show"] = t["title"], t["category"].capitalize()
+                        n["period"], n["subs"] = t["period"] or n["period"], t["subs"]
             send_all(tracker, "news", new, news_embed,
                      lambda n: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]')))
+            if new:
+                back_to_english(page)
 
         # ----- Events : image de l'event (déjà parfait)
         if POST_EVENTS:
             open_page("Events", "main h3")
             evs = list(reversed([e for e in page.evaluate(EVENTS_JS) if e["title"]]))
             new = tracker.to_post("events", [(e["id"], e) for e in evs])
+            if new and LANGUE == "FR":
+                to_display_lang(page)
+                fr = {e["idx"]: e for e in page.evaluate(EVENTS_JS)}
+                for _, e in new:
+                    t = fr.get(e["idx"])
+                    if t and t["title"]:
+                        e["title"], e["section"] = t["title"], t["section"] or e["section"]
+                        if t["category"] and t["category"] != "Event":
+                            e["category_show"] = t["category"].capitalize()
+                back_to_english(page)
             send_all(tracker, "events", new, event_embed)
 
         # ----- Units : nouveaux persos, reworks, Coming Soon
@@ -487,8 +638,23 @@ def main():
             if POST_COMING_SOON:
                 coming = list(reversed(data["coming"]))
                 new = tracker.to_post("coming", [(u["id"], u) for u in coming])
-                send_all(tracker, "coming", new, lambda u: unit_embed(u, "coming"),
-                         lambda u: snapshot(page, page.locator(f'[data-relay-soon="{u["idx"]}"]')))
+                if new:
+                    # Un seul message : la photo de tout le bloc "Bientôt disponible" + la liste des nouveaux
+                    to_display_lang(page)
+                    png = snapshot(page, page.locator('[data-relay-soon-block="1"]'))
+                    back_to_english(page)
+                    lines = [f"• **{u['name']}**" + (f" — {u['title']}" if u["title"] else "") for _, u in new]
+                    label, color = UNIT_STYLE["coming"]
+                    embed = {
+                        "author": {"name": label},
+                        "title": (f"{len(new)} nouveaux persos à venir" if len(new) > 1 else "Nouveau perso à venir"),
+                        "url": f"{SITE}/Units",
+                        "description": "\n".join(lines)[:4000],
+                        "color": color,
+                        "footer": {"text": "sunagitsunedt.com"},
+                    }
+                    if post_one(embed, png):
+                        tracker.mark("coming", [i for i, _ in new])
 
             new_units = []
             if POST_NEW_UNITS:
@@ -497,10 +663,30 @@ def main():
 
             new_rw = []
             if POST_REWORKS:
+                set_lang(page, "EN")
                 page.get_by_role("button", name="Reworked", exact=True).click()
                 page.wait_for_timeout(5000)
                 rws = page.evaluate(UNITS_JS)["list"]
                 new_rw = tracker.to_post("reworks", [(f"rw|{u['uid']}|{u['date']}", u) for u in reversed(rws)])
+
+            # Vignettes (petite carte de la liste, comme sur le site) — vue compacte, en français
+            thumbs = {}
+            if new_rw:  # le filtre "Reworked" est encore actif
+                to_display_lang(page)
+                for _, u in new_rw:
+                    thumbs[u["uid"]] = card_thumb(page, u["uid"])
+                back_to_english(page)
+            if new_units:
+                if POST_REWORKS:  # on enlève le filtre "Reworked" pour revoir les nouveautés
+                    page.get_by_role("button", name="Reworked", exact=True).click()
+                    page.wait_for_timeout(5000)
+                to_display_lang(page)
+                for _, u in new_units:
+                    thumbs.setdefault(u["uid"], card_thumb(page, u["uid"]))
+                back_to_english(page)
+                if POST_REWORKS:  # on remet le filtre pour retrouver aussi les reworks en grandes cartes
+                    page.get_by_role("button", name="Reworked", exact=True).click()
+                    page.wait_for_timeout(5000)
 
             # Pour les images des persos, on passe en "grandes cartes" (l'illustration complète)
             if new_units or new_rw:
@@ -523,7 +709,7 @@ def main():
                             if info.get("rank"):
                                 extra += f"\n🏅 Rang global : **{info['rank']}**"
                             embed["description"] = (embed["description"] + extra)[:4000]
-                        if not post_one(embed, png):
+                        if not post_one(embed, png, thumbs.get(u["uid"])):
                             break
                         tracker.mark(key, [i])
 
