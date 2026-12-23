@@ -74,7 +74,9 @@ NEWS_JS = r"""
       .filter(b => b !== box && !b.querySelector('h3'))
       .map(b => b.innerText.trim()).filter(Boolean);
   const img = [...box.querySelectorAll('img')].find(i => i.src && i.src.startsWith('http'));
-  return {idx, title: h3.innerText.trim(), category, date, period, subs, image: img ? img.src : null};
+  const hasBanner = [...box.querySelectorAll('img')].some(i => i.getBoundingClientRect().width > 250);
+  return {idx, title: h3.innerText.trim(), category, date, period, subs, hasBanner,
+          image: hasBanner && img ? img.src : null};
 })
 """
 
@@ -527,9 +529,43 @@ RATEUP_JS = r"""
 """
 
 
-def rate_up(page, idx):
-    """Ouvre l'annonce n°idx de la page News et photographie le bloc des persos en rate up.
-    Renvoie (image, lien de l'annonce, noms des persos)."""
+NOTICE_JS = r"""
+() => {
+  const art = document.querySelector('main article');
+  if (!art) return null;
+  const images = [];
+  const md = node => {
+    if (node.nodeType === 3) return node.textContent.replace(/\s+/g, ' ');
+    if (node.nodeType !== 1) return '';
+    const t = node.tagName.toLowerCase();
+    if (t === 'img') {
+      if (node.src && node.src.startsWith('http') && node.getBoundingClientRect().width > 120) images.push(node.src);
+      return '';
+    }
+    if (t === 'br') return '\n';
+    if (t === 'hr') return '\n';
+    if (t === 'tr') return [...node.children].map(c => md(c).trim()).filter(Boolean).join(' | ') + '\n';
+    const inner = [...node.childNodes].map(md).join('');
+    if (/^h[1-6]$/.test(t)) return inner.trim() ? `\n**${inner.trim()}**\n` : '';
+    if (t === 'li') return `• ${inner.trim().replace(/^・\s*/, '')}\n`;
+    if (t === 'b' || t === 'strong') return inner.trim() ? `**${inner.trim()}** ` : '';
+    if (t === 'a') { const h = node.getAttribute('href') || ''; return h.startsWith('http') && inner.trim() ? `[${inner.trim()}](${h})` : inner; }
+    if (['p', 'div', 'ul', 'ol', 'section', 'table', 'tbody', 'blockquote'].includes(t)) return inner.trim() ? inner.trim() + '\n' : '';
+    return inner;
+  };
+  // le 1er bloc de l'article = titre + dates (déjà dans la carte) : on le saute
+  const blocks = [...art.children].slice(art.children.length > 1 ? 1 : 0);
+  let text = blocks.map(md).join('\n');
+  text = text.split('\n').map(l => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return {text, images};
+}
+"""
+
+
+def open_notice(page, idx, recruitment):
+    """Ouvre l'annonce n°idx de la page News (en français).
+    Renvoie {url, text, images, rate_png, names}."""
+    out = {"url": None, "text": "", "images": [], "rate_png": None, "names": []}
     try:
         page.goto(f"{SITE}/News", wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector("main h3", timeout=60000)
@@ -538,14 +574,21 @@ def rate_up(page, idx):
         page.locator(f'[data-relay-news="{idx}"]').first.click()
         page.wait_for_url(re.compile(r"notice="), timeout=15000)
         page.wait_for_timeout(3500)
-        info = page.evaluate(RATEUP_JS)
-        if not info:
-            return None, page.url, []
-        png = snapshot(page, page.locator('[data-relay-rateup="1"]'))
-        return png, page.url, info["names"]
+        out["url"] = page.url
+        if recruitment and POST_RATE_UP:
+            info = page.evaluate(RATEUP_JS)
+            if info:
+                out["rate_png"] = snapshot(page, page.locator('[data-relay-rateup="1"]'))
+                out["names"] = info["names"]
+        else:
+            info = page.evaluate(NOTICE_JS) or {}
+            out["text"], out["images"] = info.get("text", ""), info.get("images", [])
     except Exception as ex:
-        print(f"  rate up introuvable ({ex.__class__.__name__})")
-        return None, None, []
+        print(f"  annonce illisible ({ex.__class__.__name__})")
+    return out
+
+
+NOTICE_MAX = 1800  # longueur max du texte de l'annonce recopié dans la carte
 
 
 TRANSFERS_JS = r"""
@@ -1153,26 +1196,32 @@ def main():
                         n["title"], n["category_show"] = t["title"], t["category"].capitalize()
                         n["period"], n["subs"] = t["period"] or n["period"], t["subs"]
             if new:
-                # 1) photo de chaque carte d'actu (bannière) depuis la liste
+                # 1) photo de la carte seulement si elle a une vraie bannière (sinon : cadre noir)
                 to_display_lang(page)
-                cards = {n["idx"]: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]')) for _, n in new}
-                # 2) pour les recrutements : on ouvre l'annonce et on prend les persos en rate up
-                extra = {}
+                cards = {n["idx"]: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]'))
+                         for _, n in new if n.get("hasBanner")}
+                # 2) on ouvre chaque annonce : rate up pour les recrutements, texte pour le reste
+                details = {}
                 for _, n in new:
-                    if POST_RATE_UP and "TRANSFER" in n.get("category_en", n["category"]).upper():
-                        extra[n["idx"]] = rate_up(page, n["idx"])
-                # 3) envoi : bannière + rate up dans le même message
+                    rec = "TRANSFER" in n.get("category_en", n["category"]).upper()
+                    details[n["idx"]] = open_notice(page, n["idx"], rec)
+                # 3) envoi
                 for i, n in new:
-                    pngs = [cards.get(n["idx"])]
-                    rate_png, url, names = extra.get(n["idx"], (None, None, []))
+                    d = details.get(n["idx"], {})
+                    if not n.get("hasBanner"):
+                        n["image"] = (d.get("images") or [None])[0]  # image de l'annonce s'il y en a une
                     embed = news_embed(n)
-                    if url:
-                        embed["url"] = url
-                    if names:
-                        embed["description"] = (embed["description"] + "\n⭐ **Rate up :** " + ", ".join(names))[:4000]
-                    if rate_png:
-                        pngs.append(rate_png)
-                    pngs = [p for p in pngs if p]
+                    if d.get("url"):
+                        embed["url"] = d["url"]
+                    if d.get("names"):
+                        embed["description"] = (embed["description"] + "\n⭐ **Rate up :** " + ", ".join(d["names"]))[:4000]
+                    if d.get("text"):
+                        body = d["text"]
+                        if len(body) > NOTICE_MAX:
+                            body = body[:NOTICE_MAX].rsplit("\n", 1)[0] + "\n…"
+                        more = f"\n\n📖 [Lire l'annonce complète]({d['url']})" if d.get("url") else ""
+                        embed["description"] = ((embed["description"] + "\n\n" if embed["description"] else "") + body + more)[:4000]
+                    pngs = [p for p in (cards.get(n["idx"]), d.get("rate_png")) if p]
                     if len(pngs) > 1:  # bannière en haut, rate up en dessous : une seule image
                         pngs = combine(page.context, pngs)
                     if not post_one(embed, pngs):
