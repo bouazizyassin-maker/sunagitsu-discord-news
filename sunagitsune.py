@@ -23,6 +23,14 @@ from playwright.sync_api import sync_playwright
 SITE = "https://sunagitsunedt.com"
 BOT_NAME = "NT Mouss"
 
+POST_TELEGRAM = True      # posts du canal Telegram CTDT Breaking News (dans le salon des news)
+TELEGRAM_CHANNEL = "CTDTBreakingNews"
+TELEGRAM_URL = ""  # (laisser vide)
+# Tri des messages Telegram : True = posté, False = ignoré
+TG_ANNONCES = True        # annonces officielles : bannières, events, maintenance… ("[Upcoming] … From 24 Dec 16:00 JST")
+TG_LEAKS = True           # leaks en images (captures avec peu ou pas de texte)
+TG_AVIS = False           # avis / remarques de l'admin sans annonce ("tomorrow would be a great chance…", notes)
+TG_TRANSFERES = False     # messages transférés depuis d'autres canaux (manga, pubs…)
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
 POST_NEW_UNITS = True     # nouveaux persos (page Units)
@@ -749,6 +757,226 @@ def update_banner_board(ctx, page, tracker):
             tracker.save()
 
 
+TELEGRAM_JS = r"""
+() => {
+  const bg = el => { const m = (el.getAttribute('style') || '').match(/url\(['"]?(.*?)['"]?\)/); return m ? m[1] : null; };
+  const md = node => {
+    if (node.nodeType === 3) return node.textContent;
+    if (node.nodeType !== 1) return '';
+    const inner = [...node.childNodes].map(md).join('');
+    const t = node.tagName.toLowerCase(), cls = node.classList;
+    if (t === 'br') return '\n';
+    if ((t === 'i' && cls.contains('emoji')) || t === 'tg-emoji') return node.textContent;
+    if (!inner.trim()) return inner;
+    if (t === 'b' || t === 'strong') return `**${inner}**`;
+    if (t === 'i' || t === 'em') return `*${inner}*`;
+    if (t === 'u') return `__${inner}__`;
+    if (t === 's' || t === 'del') return `~~${inner}~~`;
+    if (t === 'code') return '`' + inner + '`';
+    if (t === 'pre') return '```\n' + node.textContent + '\n```';
+    if (t === 'blockquote') return inner.split('\n').map(l => '> ' + l).join('\n');
+    if (cls.contains('tg-spoiler') || t === 'tg-spoiler') return `||${inner}||`;
+    if (t === 'a') {
+      const href = node.getAttribute('href') || '';
+      if (!href || inner.trim() === href) return href || inner;
+      const abs = href.startsWith('?') ? 'https://t.me/s/' + location.pathname.split('/').pop() + href : href;
+      return `[${inner}](${abs})`;
+    }
+    return inner;
+  };
+  return [...document.querySelectorAll('.tgme_widget_message[data-post]')].map(m => {
+    const id = parseInt(m.dataset.post.split('/').pop(), 10);
+    const textEl = [...m.querySelectorAll('.js-message_text')].find(e => !e.closest('.tgme_widget_message_reply'));
+    const media = []; let tooBig = false;
+    m.querySelectorAll('a.tgme_widget_message_photo_wrap').forEach(a => { const u = bg(a); if (u) media.push(u); });
+    m.querySelectorAll('.tgme_widget_message_video_player').forEach(w => {
+      const v = w.querySelector('video[src]');
+      if (v) media.push(v.src);
+      else { tooBig = true; const th = w.querySelector('.tgme_widget_message_video_thumb'); if (th && bg(th)) media.push(bg(th)); }
+    });
+    if (m.querySelector('.message_media_not_supported')) tooBig = true;
+    const fwd = m.querySelector('.tgme_widget_message_forwarded_from_name');
+    const time = m.querySelector('time[datetime]');
+    const avatar = document.querySelector('.tgme_widget_message_user_photo img, .tgme_page_photo_image img, .tgme_channel_info_header img');
+    return {id, text: textEl ? md(textEl).trim() : '', media: media.slice(0, 10), tooBig,
+            fwd: fwd ? fwd.textContent.trim() : '', date: time ? time.getAttribute('datetime') : '',
+            avatar: avatar && avatar.src.startsWith('http') ? avatar.src : ''};
+  }).filter(p => p.id && (p.text || p.media.length));
+}
+"""
+
+
+TG_ANNONCE_RE = re.compile(
+    r"\[(upcoming|now on|notice|info|maintenance|update|event|campaign)\]|\bJST\b|transfer|banner|"
+    r"recrutement|event|campaign|maintenance|login bonus|anniversary|dream fest|superstar|"
+    r"coming soon|scenario|new player|rework|ver\.?\s?\d", re.I)
+TG_AVIS_RE = re.compile(r"\brating\b|tier ?list|\bopinion\b|\bpoll\b|\bvote\b", re.I)
+
+
+def telegram_kind(post):
+    """Classe un message : 'transfere', 'leak', 'annonce' ou 'avis'."""
+    text = post["text"]
+    if post["fwd"]:
+        return "transfere"
+    if TG_AVIS_RE.search(text):
+        return "avis"
+    if TG_ANNONCE_RE.search(text):
+        return "annonce"
+    if post["media"]:
+        return "leak"
+    return "avis"
+
+
+def telegram_wanted(post):
+    return {"annonce": TG_ANNONCES, "leak": TG_LEAKS, "avis": TG_AVIS,
+            "transfere": TG_TRANSFERES}[telegram_kind(post)]
+
+
+def photo_grid(ctx, images):
+    """Plus de 4 photos : une seule image en grille (3 colonnes), fond sombre."""
+    import base64
+    cols = 3 if len(images) >= 5 else 2
+    cells = "".join(f'<img src="data:image/jpeg;base64,{base64.b64encode(b).decode()}" '
+                    f'style="width:100%;display:block;border-radius:8px">' for b in images)
+    html = f"""<html><body style="margin:0;background:#0f1115">
+      <div style="width:1500px;padding:14px;box-sizing:border-box;display:grid;
+                  grid-template-columns:repeat({cols},1fr);gap:12px;align-items:start">{cells}</div>
+      </body></html>"""
+    page = ctx.browser.new_page(viewport={"width": 1500, "height": 800})
+    try:
+        page.set_content(html)
+        page.wait_for_function("[...document.images].every(i => i.complete)", timeout=15000)
+        return page.screenshot(full_page=True, type="jpeg", quality=88)
+    except Exception as ex:
+        print(f"  grille impossible ({ex.__class__.__name__})")
+        return None
+    finally:
+        page.close()
+
+
+TG_STYLE = {
+    "annonce": ("📢 Annonce", 0x229ED9),
+    "leak": ("🔍 Leak", 0x9B59B6),
+    "avis": ("💬 Info", 0x95A5A6),
+    "transfere": ("↪️ Transféré", 0x95A5A6),
+}
+
+
+def telegram_post(post, ctx=None) -> bool:
+    """Poste un message Telegram sous forme de carte Discord (texte, photos en galerie, vidéos jointes)."""
+    photos, videos = [], []
+    for url in post["media"]:
+        try:
+            r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+        except requests.RequestException:
+            post["tooBig"] = True
+            continue
+        if not r.ok or len(r.content) > 10 * 1024 * 1024:
+            post["tooBig"] = True
+            continue
+        is_video = "video" in r.headers.get("Content-Type", "") or url.split("?")[0].endswith(".mp4")
+        (videos if is_video else photos).append(r.content)
+
+    link = f"https://t.me/{TELEGRAM_CHANNEL}/{post['id']}"
+    label, color = TG_STYLE.get(post.get("kind", "annonce"), TG_STYLE["annonce"])
+    text = post["text"].strip()
+    # 1re ligne courte = titre de la carte, le reste = description
+    title, body = "", text
+    first, _, rest = text.partition("\n")
+    if first and len(first) <= 200:
+        title, body = first.strip("*_ "), rest.strip()
+    if not title:
+        title = "Nouveau leak" if post.get("kind") == "leak" else "CTDT Breaking News"
+    extra = []
+    if videos:
+        extra.append("🎬 Vidéo ci-dessus")
+    if post["tooBig"]:
+        extra.append(f"📎 [Média complet sur Telegram]({link})")
+    if post["fwd"]:
+        extra.append(f"↪️ Transféré de {post['fwd']}")
+    description = (body + ("\n\n" if body and extra else "") + "\n".join(extra))[:4000]
+
+    embed = {
+        "author": {"name": f"{label} · CTDT Breaking News", "url": f"https://t.me/{TELEGRAM_CHANNEL}"},
+        "title": title[:256],
+        "url": link,
+        "description": description,
+        "color": color,
+        "footer": {"text": "Telegram · CTDT Breaking News"},
+    }
+    if post.get("avatar"):
+        embed["author"]["icon_url"] = post["avatar"]
+    if post.get("date"):
+        embed["timestamp"] = post["date"]
+
+    uploads, embeds = [], [embed]
+    if len(photos) > 4 and ctx is not None:  # grosse série de leaks : une image en grille
+        grid = photo_grid(ctx, photos)
+        photos = [grid] if grid else photos[:4]
+    for k, ph in enumerate(photos[:4]):  # jusqu'à 4 photos : galerie Discord (même lien = même carte)
+        name = f"photo{k}.jpg"
+        uploads.append((name, ph, "image/jpeg"))
+        if k == 0:
+            embed["image"] = {"url": f"attachment://{name}"}
+        else:
+            embeds.append({"url": link, "image": {"url": f"attachment://{name}"}})
+    for k, vd in enumerate(videos[:2]):
+        uploads.append((f"video{k}.mp4", vd, "video/mp4"))
+
+    payload = {"username": BOT_NAME, "embeds": embeds, "allowed_mentions": {"parse": []}}
+    for _ in range(5):
+        multipart = {"payload_json": (None, json.dumps(payload), "application/json")}
+        for k, (name, data, mime) in enumerate(uploads):
+            multipart[f"files[{k}]"] = (name, data, mime)
+        r = requests.post(WEBHOOK, files=multipart, timeout=90)
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+            continue
+        if r.status_code >= 400:
+            print(f"  Erreur Discord {r.status_code} : {r.text[:300]}")
+            return False
+        time.sleep(1)
+        return True
+    return False
+
+
+def update_telegram(page, tracker):
+    """Nouveaux posts du canal Telegram public (page t.me/s/...)."""
+    page.goto(TELEGRAM_URL or f"https://t.me/s/{TELEGRAM_CHANNEL}", wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_selector(".tgme_widget_message[data-post]", timeout=60000)
+    posts = sorted(page.evaluate(TELEGRAM_JS), key=lambda p: p["id"])
+    print(f"[telegram] {len(posts)} post(s) trouvé(s), dernier n°{posts[-1]['id'] if posts else '-'}")
+    if not posts:
+        return
+    for p in posts:
+        p["kind"] = telegram_kind(p)
+    if TEST_MODE:
+        wanted = [p for p in posts if telegram_wanted(p)]
+        print("[telegram] mode test : envoi du dernier post retenu")
+        if wanted:
+            telegram_post(wanted[-1], page.context)
+        return
+    last = tracker.state.get("telegram")
+    if last is None:  # premier lancement : on part du dernier post sans rien envoyer
+        tracker.state["telegram"] = posts[-1]["id"]
+        tracker.save()
+        print(f"[telegram] premier lancement : départ après le post {posts[-1]['id']}")
+        return
+    new = [p for p in posts if p["id"] > last]
+    if len(new) > MAX_NEW_PER_RUN:
+        print(f"[telegram] {len(new)} posts d'un coup : seuls les {MAX_NEW_PER_RUN} derniers sont postés")
+        new = new[-MAX_NEW_PER_RUN:]
+    for p in new:
+        if not telegram_wanted(p):
+            print(f"[telegram] post {p['id']} ignoré ({p['kind']})")
+        else:
+            print(f"[telegram] post {p['id']} ({p['kind']})")
+            if not telegram_post(p, page.context):
+                break
+        tracker.state["telegram"] = p["id"]
+        tracker.save()
+
+
 def unit_sheet(ctx, u):
     """Ouvre la fiche du perso et renvoie (capture du haut de la fiche, infos texte)."""
     if not u.get("url"):
@@ -900,6 +1128,13 @@ def main():
             page.wait_for_selector(selector, timeout=60000)
             page.wait_for_timeout(4000)  # laisse le contenu finir de charger
             set_lang(page, "EN")  # le repérage des nouveautés se fait toujours en anglais
+
+        # ----- Telegram : canal CTDT Breaking News
+        if POST_TELEGRAM:
+            try:
+                update_telegram(page, tracker)
+            except Exception as ex:
+                print(f"[telegram] erreur ({ex.__class__.__name__}: {ex})")
 
         # ----- News : capture de la carte complète (bannière, titre, dates)
         if POST_NEWS:
