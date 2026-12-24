@@ -35,7 +35,8 @@
   "https://sunagitsunedt.com/EventDetails?id=253",
   "ev|Campaign|Dec 17, 08:00 AM",
   "https://sunagitsunedt.com/EventDetails?id=259",
-  "https://sunagitsunedt.com/EventDetails?id=254"
+  "https://sunagitsunedt.com/EventDetails?id=254",
+  "ev|Captain Tsubasa 45th Anniversary|Dec 21, 08:00 AM"
  ],
  "units": [
   "6ae6399375616592040866cf",
@@ -172,10 +173,6 @@
   "rw|6a6efc8e017e592f36a41fcc|26 November 2026"
  ],
  "banners": {
-  "6b10fc0f7eef21d94a82929a": {
-   "msg": null,
-   "end": 1798088400
-  },
   "6b10fc2140edd75c0516b133": {
    "msg": null,
    "end": 1798268400
@@ -187,10 +184,6 @@
   "6b237113132ea6579fb93c58": {
    "msg": null,
    "end": 1798700400
-  },
-  "6b10fc16e0f879c27f522cfa": {
-   "msg": "1584575222265286842",
-   "end": 1798088400
   },
   "6b2371287b4ac8df50838eab": {
    "msg": null,
@@ -214,5 +207,5 @@
   }
  },
  "banners_format": 3,
- "telegram": 41419
+ "telegram": 41430
 }
