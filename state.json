@@ -36,7 +36,13 @@
   "ev|Campaign|Dec 17, 08:00 AM",
   "https://sunagitsunedt.com/EventDetails?id=259",
   "https://sunagitsunedt.com/EventDetails?id=254",
-  "ev|Captain Tsubasa 45th Anniversary|Dec 21, 08:00 AM"
+  "ev|Captain Tsubasa 45th Anniversary|Dec 21, 08:00 AM",
+  "https://sunagitsunedt.com/EventDetails?id=cup_44",
+  "https://sunagitsunedt.com/EventDetails?id=261",
+  "https://sunagitsunedt.com/EventDetails?id=10039",
+  "https://sunagitsunedt.com/EventDetails?id=262",
+  "https://sunagitsunedt.com/EventDetails?id=263",
+  "https://sunagitsunedt.com/EventDetails?id=257"
  ],
  "units": [
   "6ae6399375616592040866cf",
@@ -170,7 +176,37 @@
   "rw|6a3be4b9fc6eb7c6e496558d|26 November 2026",
   "rw|6a5835d62fef3a9db8bcf687|26 November 2026",
   "rw|6a68a3dfb0be956fdb5bb29a|26 November 2026",
-  "rw|6a6efc8e017e592f36a41fcc|26 November 2026"
+  "rw|6a6efc8e017e592f36a41fcc|26 November 2026",
+  "rw|699f4404587d71795460b114|24 December 2026",
+  "rw|699f4540134a78bc8820305d|24 December 2026",
+  "rw|699f4612a7f6e62ac1e058da|24 December 2026",
+  "rw|699fdff7abb236a8519da03b|24 December 2026",
+  "rw|69a7f883222d042365fd5ee8|24 December 2026",
+  "rw|69a7f8968f877ac351bc5b02|24 December 2026",
+  "rw|69a7f8c9e9541d2a52438a3d|24 December 2026",
+  "rw|69a7f8da7483b1e236591dc0|24 December 2026",
+  "rw|69a7f92bb29bfbfdcf99ccba|24 December 2026",
+  "rw|69a7f92bd7e4aa580b83a920|24 December 2026",
+  "rw|69a7f959d879f4e8d26dd772|24 December 2026",
+  "rw|69a7f999d13a635a0fe4badd|24 December 2026",
+  "rw|69a7f9a28da685882db72866|24 December 2026",
+  "rw|69a7f9cb2de45bc51d8bc24e|24 December 2026",
+  "rw|69a7f9d2b906168ea9c928f9|24 December 2026",
+  "rw|69a7fa1f85c7585a6edab309|24 December 2026",
+  "rw|69a7fa2591033ef094e37f29|24 December 2026",
+  "rw|69a7fa2d070d58096aa4cf19|24 December 2026",
+  "rw|69a7fa6347d13f99523b3d96|24 December 2026",
+  "rw|69a7fa6714e06047e519db30|24 December 2026",
+  "rw|69a7fa987aed034fc7dd1dbf|24 December 2026",
+  "rw|69a7faa047d13f99523b3dca|24 December 2026",
+  "rw|69a7faa72cd81c1a2226480a|24 December 2026",
+  "rw|69a7faa8b51195896d5e41d7|24 December 2026",
+  "rw|69a7faab85b2ac5865ab1524|24 December 2026",
+  "rw|69a7fad8cd733bc24e97d6c9|24 December 2026",
+  "rw|69a7fb59703715ab893f0e60|24 December 2026",
+  "rw|69a7fb92b244a16812df4840|24 December 2026",
+  "rw|69a7fb95a01c68667e6f0fb1|24 December 2026",
+  "rw|69a7fbae06afa50229fbd005|24 December 2026"
  ],
  "banners": {
   "6b10fc2140edd75c0516b133": {
@@ -207,5 +243,5 @@
   }
  },
  "banners_format": 3,
- "telegram": 41430
+ "telegram": 41517
 }
