@@ -294,15 +294,15 @@
    "msg": "1586278057621323867",
    "end": 1798441200,
    "ok": false,
-   "tries": 10
+   "tries": 11
   },
   "6b23711e799c5116a4f4352d": {
    "msg": "1586715869935960227",
    "end": 1798959600,
    "ok": false,
-   "tries": 10
+   "tries": 11
   }
  },
  "banners_format": 3,
- "telegram": 41665
+ "telegram": 41667
 }
