@@ -53,7 +53,8 @@
   "012e78642054508e",
   "7a55b648a5c72474",
   "b3697d925b6586f8",
-  "350bc42b5f67afdc"
+  "350bc42b5f67afdc",
+  "cfc9e3bafd76e2ee"
  ],
  "events": [
   "https://sunagitsunedt.com/EventDetails?id=cup_43",
@@ -290,6 +291,10 @@
   "6b23711bfbc16b9ba0df5af2": {
    "msg": "1586278057621323867",
    "end": 1798441200
+  },
+  "6b23711e799c5116a4f4352d": {
+   "msg": "1586715869935960227",
+   "end": 1798959600
   }
  },
  "banners_format": 3,
