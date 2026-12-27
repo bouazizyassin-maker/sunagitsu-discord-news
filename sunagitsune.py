@@ -31,6 +31,7 @@ TG_ANNONCES = True        # annonces officielles : bannières, events, maintenan
 TG_LEAKS = True           # leaks en images (captures avec peu ou pas de texte)
 TG_AVIS = False           # avis / remarques de l'admin sans annonce ("tomorrow would be a great chance…", notes)
 TG_TRANSFERES = False     # messages transférés depuis d'autres canaux (manga, pubs…)
+TG_PUBS = False           # pubs : ventes de comptes, WhatsApp, numéros de téléphone, prix…
 POST_NEWS = True          # actus du jeu (page News)
 POST_EVENTS = True        # events (page Events)
 POST_NEW_UNITS = True     # nouveaux persos (page Units)
@@ -49,6 +50,7 @@ WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
 # Salon "bannières en cours" (un webhook à part) : le bot y poste les bannières et supprime celles qui sont finies
 WEBHOOK_BANNIERES = os.environ.get("DISCORD_WEBHOOK_BANNIERES", "")
 BANNIERES_PAYANTES = False  # False : les bannières payantes ne sont pas affichées dans le salon des bannières
+BANNIERE_ESSAIS = 24  # bannière postée sans joueurs en vedette : on réessaie à chaque passage (24 x 30 min = 12 h)
 TEST_MODE = os.environ.get("TEST_MODE", "").lower() == "true"
 STATE_FILE = Path(__file__).with_name("state.json")
 KEEP_IDS = 1000
@@ -235,9 +237,8 @@ def event_embed(ev):
     return e
 
 
-def post_one(embed, pngs=None, thumb=None, webhook=None):
-    """Envoie une carte sur Discord. pngs = une capture ou une liste de captures (max 10).
-    thumb = petite image affichée en haut à droite de la carte."""
+def build_message(embed, pngs=None, thumb=None):
+    """Prépare la carte Discord + la liste des fichiers images à joindre."""
     if isinstance(pngs, bytes):
         pngs = [pngs]
     pngs = [p for p in (pngs or []) if p][:9]
@@ -253,13 +254,24 @@ def post_one(embed, pngs=None, thumb=None, webhook=None):
     if thumb:
         embeds[0]["thumbnail"] = {"url": "attachment://vignette.png"}
         uploads.append(("vignette.png", thumb))
-    payload = {"username": BOT_NAME, "embeds": embeds, "allowed_mentions": {"parse": []}}
+    return {"embeds": embeds, "allowed_mentions": {"parse": []}}, uploads
+
+
+def multipart(payload, uploads):
+    files = {"payload_json": (None, json.dumps(payload), "application/json")}
+    for k, (name, p) in enumerate(uploads):
+        files[f"files[{k}]"] = (name, p, "image/jpeg" if name.endswith(".jpg") else "image/png")
+    return files
+
+
+def post_one(embed, pngs=None, thumb=None, webhook=None):
+    """Envoie une carte sur Discord. pngs = une capture ou une liste de captures (max 10).
+    thumb = petite image affichée en haut à droite de la carte."""
+    payload, uploads = build_message(embed, pngs, thumb)
+    payload["username"] = BOT_NAME
     for _ in range(5):
         if uploads:
-            files = {"payload_json": (None, json.dumps(payload), "application/json")}
-            for k, (name, p) in enumerate(uploads):
-                files[f"files[{k}]"] = (name, p, "image/jpeg" if name.endswith(".jpg") else "image/png")
-            r = requests.post((webhook or WEBHOOK) + "?wait=true", timeout=90, files=files)
+            r = requests.post((webhook or WEBHOOK) + "?wait=true", timeout=90, files=multipart(payload, uploads))
         else:
             r = requests.post((webhook or WEBHOOK) + "?wait=true", json=payload, timeout=30)
         if r.status_code == 429:
@@ -274,6 +286,44 @@ def post_one(embed, pngs=None, thumb=None, webhook=None):
         except ValueError:
             return True
     return False
+
+
+def edit_message(webhook, message_id, embed, pngs=None) -> bool:
+    """Remplace le contenu d'un message déjà posté (même place dans le salon). True si réussi."""
+    payload, uploads = build_message(embed, pngs)
+    payload["attachments"] = [{"id": k, "filename": name} for k, (name, _) in enumerate(uploads)]
+    for _ in range(5):
+        r = requests.patch(f"{webhook}/messages/{message_id}", timeout=90, files=multipart(payload, uploads))
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+            continue
+        if r.status_code >= 400:
+            print(f"  Modification impossible {r.status_code} : {r.text[:200]}")
+            return False
+        time.sleep(1)
+        return True
+    return False
+
+
+def get_message(webhook, message_id):
+    """Relit un message posté par ce webhook. Renvoie le message, 'gone' s'il a été supprimé, None si erreur."""
+    for _ in range(3):
+        try:
+            r = requests.get(f"{webhook}/messages/{message_id}", timeout=30)
+        except requests.RequestException:
+            return None
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+            continue
+        if r.status_code == 404:
+            return "gone"
+        if r.status_code >= 400:
+            return None
+        try:
+            return r.json()
+        except ValueError:
+            return None
+    return None
 
 
 def delete_message(webhook, message_id) -> bool:
@@ -658,6 +708,21 @@ FEATURED_JS = r"""
 }
 """
 
+FEATURED_READY_JS = r"""
+() => {
+  const main = document.querySelector('main');
+  if (!main) return false;
+  let h2 = false;
+  for (const el of main.querySelectorAll('h2, a[href*="UnitDetails"]')) {
+    if (el.tagName === 'H2') {
+      if (h2) return false;
+      if (/featured|vedette/i.test(el.textContent || '')) h2 = true;
+    } else if (h2) return true;
+  }
+  return false;
+}
+"""
+
 PARIS = ZoneInfo("Europe/Paris")
 
 
@@ -678,6 +743,11 @@ def banner_post(ctx, b):
         page.wait_for_timeout(2500)
         to_display_lang(page)
         page.wait_for_timeout(1500)
+        try:  # les joueurs en vedette s'affichent parfois après le reste de la page
+            page.wait_for_function(FEATURED_READY_JS, timeout=25000)
+            page.wait_for_timeout(1500)
+        except Exception:
+            print("  pas (encore) de joueurs en vedette sur la page de la bannière")
         page.evaluate("document.querySelectorAll('main img').forEach(i => i.loading = 'eager')")
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")  # charge toutes les images
         page.wait_for_timeout(1500)
@@ -781,6 +851,41 @@ def update_banner_board(ctx, page, tracker):
                 del board[bid]
                 tracker.save()
 
+    # 2 bis) bannières postées sans leurs joueurs en vedette (le site les ajoute parfois plus tard) :
+    #        on réessaie, et dès qu'ils apparaissent on complète le message déjà posté
+    by_id = {b["id"]: b for b in live}
+    for bid, info in list(board.items()):
+        b = by_id.get(bid)
+        if not info.get("msg") or info.get("ok") or not b or bid in paid or (b["end_ts"] or 0) <= now:
+            continue
+        if "ok" not in info:  # message posté par une ancienne version : on regarde s'il a déjà ses joueurs
+            m = get_message(WEBHOOK_BANNIERES, info["msg"])
+            if m == "gone":  # supprimé à la main : on n'y touche plus
+                info["ok"] = True
+                tracker.save()
+                continue
+            if isinstance(m, dict) and str(((m.get("embeds") or [{}])[0]).get("title", "")).startswith("⭐"):
+                info["ok"] = True
+                tracker.save()
+                continue
+        if info.get("tries", 0) >= BANNIERE_ESSAIS:
+            continue
+        info["ok"] = False
+        info["tries"] = info.get("tries", 0) + 1
+        print(f"[bannières] {bid} : on cherche encore les joueurs en vedette (essai {info['tries']})")
+        png, players = banner_post(ctx, b)
+        if players:
+            embed = banner_embed(b, players)
+            if edit_message(WEBHOOK_BANNIERES, info["msg"], embed, png):
+                print("  message complété avec les joueurs en vedette")
+                info["ok"] = True
+            else:  # modification refusée : on remplace le message
+                mid = post_one(embed, png, webhook=WEBHOOK_BANNIERES)
+                if mid and mid is not True:
+                    delete_message(WEBHOOK_BANNIERES, info["msg"])
+                    info["msg"], info["ok"] = mid, True
+        tracker.save()
+
     # 3) nouvelles bannières (de la plus ancienne à la plus récente)
     new = [b for b in live if b["id"] not in board and b["end_ts"] and b["end_ts"] > now
            and (not b["start_ts"] or b["start_ts"] <= now)]  # seulement celles qui ont commencé
@@ -796,7 +901,7 @@ def update_banner_board(ctx, page, tracker):
         if not mid:
             break
         if mid is not True:
-            board[b["id"]] = {"msg": mid, "end": b["end_ts"]}
+            board[b["id"]] = {"msg": mid, "end": b["end_ts"], "ok": bool(players), "tries": 0}
             tracker.save()
 
 
@@ -853,6 +958,10 @@ TG_ANNONCE_RE = re.compile(
     r"\[(upcoming|now on|notice|info|maintenance|update|event|campaign)\]|\bJST\b|transfer|banner|"
     r"recrutement|event|campaign|maintenance|login bonus|anniversary|dream fest|superstar|"
     r"coming soon|scenario|new player|rework|ver\.?\s?\d", re.I)
+TG_PUB_RE = re.compile(
+    r"whats\s?app|chat\.whatsapp\.com|telegram\.me/\+|\bpaypal\b|\bfor sale\b|\bselling\b|\bsell(ing)? (my |an? )?account|"
+    r"\b(premium|cheap|selling|buy|sale)\s+account|\baccount\s+(for sale|available|shop)|\bPM\s*:|"
+    r"\bcontacts?\s*(📞|:)|\bprice\b|\bdiscount\b|\+\d[\d\s-]{8,}|[$€£]\s?\d|\d+\s?(\$|€|£|usd|eur)\b", re.I)
 TG_AVIS_RE = re.compile(r"\brating\b|tier ?list|\bopinion\b|\bpoll\b|\bvote\b", re.I)
 
 
@@ -861,6 +970,8 @@ def telegram_kind(post):
     text = post["text"]
     if post["fwd"]:
         return "transfere"
+    if TG_PUB_RE.search(text):
+        return "pub"
     if TG_AVIS_RE.search(text):
         return "avis"
     if TG_ANNONCE_RE.search(text):
@@ -872,7 +983,7 @@ def telegram_kind(post):
 
 def telegram_wanted(post):
     return {"annonce": TG_ANNONCES, "leak": TG_LEAKS, "avis": TG_AVIS,
-            "transfere": TG_TRANSFERES}[telegram_kind(post)]
+            "transfere": TG_TRANSFERES, "pub": TG_PUBS}[telegram_kind(post)]
 
 
 def photo_grid(ctx, images):
@@ -902,6 +1013,7 @@ TG_STYLE = {
     "leak": ("🔍 Leak", 0x9B59B6),
     "avis": ("💬 Info", 0x95A5A6),
     "transfere": ("↪️ Transféré", 0x95A5A6),
+    "pub": ("🛒 Pub", 0x95A5A6),
 }
 
 
@@ -1180,197 +1292,218 @@ def main():
                 print(f"[telegram] erreur ({ex.__class__.__name__}: {ex})")
 
         # ----- News : capture de la carte complète (bannière, titre, dates)
-        if POST_NEWS:
-            open_page("News", "main h3")
-            skip = {c.upper() for c in SKIP_NEWS_CATEGORIES}
-            news = [n for n in page.evaluate(NEWS_JS) if n["title"] and n["category"].upper() not in skip]
-            news.reverse()  # le site affiche le plus récent en premier
-            new = tracker.to_post("news", [(news_id(n), n) for n in news])
-            if new and LANGUE == "FR":
-                to_display_lang(page)
-                fr = {n["idx"]: n for n in page.evaluate(NEWS_JS)}  # mêmes actus, textes en français
-                for _, n in new:
-                    t = fr.get(n["idx"])
-                    if t and t["title"]:
-                        n["category_en"] = n["category"]
-                        n["title"], n["category_show"] = t["title"], t["category"].capitalize()
-                        n["period"], n["subs"] = t["period"] or n["period"], t["subs"]
-            if new:
-                # 1) photo de la carte seulement si elle a une vraie bannière (sinon : cadre noir)
-                to_display_lang(page)
-                cards = {n["idx"]: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]'))
-                         for _, n in new if n.get("hasBanner")}
-                # 2) on ouvre chaque annonce : rate up pour les recrutements, texte pour le reste
-                details = {}
-                for _, n in new:
-                    rec = "TRANSFER" in n.get("category_en", n["category"]).upper()
-                    details[n["idx"]] = open_notice(page, n["idx"], rec)
-                # 3) envoi
-                for i, n in new:
-                    d = details.get(n["idx"], {})
-                    if not n.get("hasBanner"):
-                        n["image"] = (d.get("images") or [None])[0]  # image de l'annonce s'il y en a une
-                    embed = news_embed(n)
-                    if d.get("url"):
-                        embed["url"] = d["url"]
-                    if d.get("names"):
-                        embed["description"] = (embed["description"] + "\n⭐ **Rate up :** " + ", ".join(d["names"]))[:4000]
-                    if d.get("text"):
-                        body = d["text"]
-                        if len(body) > NOTICE_MAX:
-                            body = body[:NOTICE_MAX].rsplit("\n", 1)[0] + "\n…"
-                        more = f"\n\n📖 [Lire l'annonce complète]({d['url']})" if d.get("url") else ""
-                        embed["description"] = ((embed["description"] + "\n\n" if embed["description"] else "") + body + more)[:4000]
-                    pngs = [p for p in (cards.get(n["idx"]), d.get("rate_png")) if p]
-                    if len(pngs) > 1:  # bannière en haut, rate up en dessous : une seule image
-                        pngs = combine(page.context, pngs)
-                    if not post_one(embed, pngs):
-                        break
-                    tracker.mark("news", [i])
+        try:
+            if POST_NEWS:
+                open_page("News", "main h3")
+                skip = {c.upper() for c in SKIP_NEWS_CATEGORIES}
+                news = [n for n in page.evaluate(NEWS_JS) if n["title"] and n["category"].upper() not in skip]
+                news.reverse()  # le site affiche le plus récent en premier
+                new = tracker.to_post("news", [(news_id(n), n) for n in news])
+                if new and LANGUE == "FR":
+                    to_display_lang(page)
+                    fr = {n["idx"]: n for n in page.evaluate(NEWS_JS)}  # mêmes actus, textes en français
+                    for _, n in new:
+                        t = fr.get(n["idx"])
+                        if t and t["title"]:
+                            n["category_en"] = n["category"]
+                            n["title"], n["category_show"] = t["title"], t["category"].capitalize()
+                            n["period"], n["subs"] = t["period"] or n["period"], t["subs"]
+                if new:
+                    # 1) photo de la carte seulement si elle a une vraie bannière (sinon : cadre noir)
+                    to_display_lang(page)
+                    cards = {n["idx"]: snapshot(page, page.locator(f'[data-relay-news="{n["idx"]}"]'))
+                             for _, n in new if n.get("hasBanner")}
+                    # 2) on ouvre chaque annonce : rate up pour les recrutements, texte pour le reste
+                    details = {}
+                    for _, n in new:
+                        rec = "TRANSFER" in n.get("category_en", n["category"]).upper()
+                        details[n["idx"]] = open_notice(page, n["idx"], rec)
+                    # 3) envoi
+                    for i, n in new:
+                        d = details.get(n["idx"], {})
+                        if not n.get("hasBanner"):
+                            n["image"] = (d.get("images") or [None])[0]  # image de l'annonce s'il y en a une
+                        embed = news_embed(n)
+                        if d.get("url"):
+                            embed["url"] = d["url"]
+                        if d.get("names"):
+                            embed["description"] = (embed["description"] + "\n⭐ **Rate up :** " + ", ".join(d["names"]))[:4000]
+                        if d.get("text"):
+                            body = d["text"]
+                            if len(body) > NOTICE_MAX:
+                                body = body[:NOTICE_MAX].rsplit("\n", 1)[0] + "\n…"
+                            more = f"\n\n📖 [Lire l'annonce complète]({d['url']})" if d.get("url") else ""
+                            embed["description"] = ((embed["description"] + "\n\n" if embed["description"] else "") + body + more)[:4000]
+                        pngs = [p for p in (cards.get(n["idx"]), d.get("rate_png")) if p]
+                        if len(pngs) > 1:  # bannière en haut, rate up en dessous : une seule image
+                            pngs = combine(page.context, pngs)
+                        if not post_one(embed, pngs):
+                            break
+                        tracker.mark("news", [i])
+                    back_to_english(page)
+        except Exception as ex:  # une page en panne n'empêche pas les autres de passer
+            print(f"[news] erreur ({ex.__class__.__name__}: {ex})")
+            try:
                 back_to_english(page)
+            except Exception:
+                pass
 
         # ----- Events : image de l'event (déjà parfait)
-        if POST_EVENTS:
-            open_page("Events", "main h3")
-            evs = list(reversed([e for e in page.evaluate(EVENTS_JS) if e["title"]]))
-            new = tracker.to_post("events", [(e["id"], e) for e in evs])
-            if new and LANGUE == "FR":
-                to_display_lang(page)
-                fr = {e["idx"]: e for e in page.evaluate(EVENTS_JS)}
-                for _, e in new:
-                    t = fr.get(e["idx"])
-                    if t and t["title"]:
-                        e["title"], e["section"] = t["title"], t["section"] or e["section"]
-                        if t["category"] and t["category"] != "Event":
-                            e["category_show"] = t["category"].capitalize()
+        try:
+            if POST_EVENTS:
+                open_page("Events", "main h3")
+                evs = list(reversed([e for e in page.evaluate(EVENTS_JS) if e["title"]]))
+                new = tracker.to_post("events", [(e["id"], e) for e in evs])
+                if new and LANGUE == "FR":
+                    to_display_lang(page)
+                    fr = {e["idx"]: e for e in page.evaluate(EVENTS_JS)}
+                    for _, e in new:
+                        t = fr.get(e["idx"])
+                        if t and t["title"]:
+                            e["title"], e["section"] = t["title"], t["section"] or e["section"]
+                            if t["category"] and t["category"] != "Event":
+                                e["category_show"] = t["category"].capitalize()
+                    back_to_english(page)
+                send_all(tracker, "events", new, event_embed)
+        except Exception as ex:  # une page en panne n'empêche pas les autres de passer
+            print(f"[events] erreur ({ex.__class__.__name__}: {ex})")
+            try:
                 back_to_english(page)
-            send_all(tracker, "events", new, event_embed)
+            except Exception:
+                pass
 
         # ----- Units : nouveaux persos, reworks, Coming Soon
-        if POST_NEW_UNITS or POST_COMING_SOON or POST_REWORKS:
-            open_page("Units", 'main a[href*="UnitDetails"]')
-            data = page.evaluate(UNITS_JS)
+        try:
+            if POST_NEW_UNITS or POST_COMING_SOON or POST_REWORKS:
+                open_page("Units", 'main a[href*="UnitDetails"]')
+                data = page.evaluate(UNITS_JS)
 
-            if POST_COMING_SOON:
-                coming = list(reversed(data["coming"]))
-                new = tracker.to_post("coming", [(u["id"], u) for u in coming])
-                if new:
-                    # Un seul message : la photo de tout le bloc "Bientôt disponible" + la liste des nouveaux
+                if POST_COMING_SOON:
+                    coming = list(reversed(data["coming"]))
+                    new = tracker.to_post("coming", [(u["id"], u) for u in coming])
+                    if new:
+                        # Un seul message : la photo de tout le bloc "Bientôt disponible" + la liste des nouveaux
+                        to_display_lang(page)
+                        png = snapshot(page, page.locator('[data-relay-soon-block="1"]'))
+                        back_to_english(page)
+                        lines = [f"• **{u['name']}**" + (f" — {u['title']}" if u["title"] else "") for _, u in new]
+                        label, color = UNIT_STYLE["coming"]
+                        embed = {
+                            "author": {"name": label},
+                            "title": (f"{len(new)} nouveaux persos à venir" if len(new) > 1 else "Nouveau perso à venir"),
+                            "url": f"{SITE}/Units",
+                            "description": "\n".join(lines)[:4000],
+                            "color": color,
+                            "footer": {"text": "sunagitsunedt.com"},
+                        }
+                        if post_one(embed, png):
+                            tracker.mark("coming", [i for i, _ in new])
+
+                new_units = []
+                if POST_NEW_UNITS:
+                    units = [u for u in data["list"] if not u["tag"].lower().startswith("rework")]
+                    new_units = tracker.to_post("units", [(u["uid"], u) for u in reversed(units)])
+
+                new_rw = []
+                if POST_REWORKS:
+                    set_lang(page, "EN")
+                    page.get_by_role("button", name="Reworked", exact=True).click()
+                    page.wait_for_timeout(5000)
+                    rws = page.evaluate(UNITS_JS)["list"]
+                    seen_rw = set(tracker.state.get("reworks") or [])
+                    for _ in range(6):  # grosse vague de reworks : on clique "Load More" jusqu'à retrouver du connu
+                        if not seen_rw or any(f"rw|{u['uid']}|{u['date']}" in seen_rw for u in rws):
+                            break
+                        more = page.get_by_role("button", name=re.compile("Load More", re.I))
+                        if more.count() == 0:
+                            break
+                        more.first.click()
+                        page.wait_for_timeout(4000)
+                        rws = page.evaluate(UNITS_JS)["list"]
+                    new_rw = tracker.to_post("reworks", [(f"rw|{u['uid']}|{u['date']}", u) for u in reversed(rws)])
+
+                def batch_post(key, new):
+                    """Grosse vague : une photo de la liste (groupée par jour) + les noms, en un seul message."""
                     to_display_lang(page)
-                    png = snapshot(page, page.locator('[data-relay-soon-block="1"]'))
+                    days = list(dict.fromkeys(u["gkey"] for _, u in new if u.get("gkey")))
+                    pngs = [snapshot(page, page.locator(f'[data-relay-day="{d}"]')) for d in days[:9]]
                     back_to_english(page)
+                    label, color = UNIT_STYLE[key]
+                    what = "persos retravaillés" if key == "reworks" else "nouveaux persos"
                     lines = [f"• **{u['name']}**" + (f" — {u['title']}" if u["title"] else "") for _, u in new]
-                    label, color = UNIT_STYLE["coming"]
+                    dates = ", ".join(fr_month_date(d) for d in days)
                     embed = {
                         "author": {"name": label},
-                        "title": (f"{len(new)} nouveaux persos à venir" if len(new) > 1 else "Nouveau perso à venir"),
+                        "title": f"{len(new)} {what}",
                         "url": f"{SITE}/Units",
-                        "description": "\n".join(lines)[:4000],
+                        "description": ((f"🗓️ {dates}\n\n" if dates else "") + "\n".join(lines))[:4000],
                         "color": color,
                         "footer": {"text": "sunagitsunedt.com"},
                     }
-                    if post_one(embed, png):
-                        tracker.mark("coming", [i for i, _ in new])
+                    if post_one(embed, [x for x in pngs if x]):
+                        tracker.mark(key, [i for i, _ in new])
 
-            new_units = []
-            if POST_NEW_UNITS:
-                units = [u for u in data["list"] if not u["tag"].lower().startswith("rework")]
-                new_units = tracker.to_post("units", [(u["uid"], u) for u in reversed(units)])
+                if len(new_rw) > BATCH_SIZE:  # le filtre "Reworked" est encore actif
+                    batch_post("reworks", new_rw)
+                    new_rw = []
 
-            new_rw = []
-            if POST_REWORKS:
-                set_lang(page, "EN")
-                page.get_by_role("button", name="Reworked", exact=True).click()
-                page.wait_for_timeout(5000)
-                rws = page.evaluate(UNITS_JS)["list"]
-                seen_rw = set(tracker.state.get("reworks") or [])
-                for _ in range(6):  # grosse vague de reworks : on clique "Load More" jusqu'à retrouver du connu
-                    if not seen_rw or any(f"rw|{u['uid']}|{u['date']}" in seen_rw for u in rws):
-                        break
-                    more = page.get_by_role("button", name=re.compile("Load More", re.I))
-                    if more.count() == 0:
-                        break
-                    more.first.click()
-                    page.wait_for_timeout(4000)
-                    rws = page.evaluate(UNITS_JS)["list"]
-                new_rw = tracker.to_post("reworks", [(f"rw|{u['uid']}|{u['date']}", u) for u in reversed(rws)])
-
-            def batch_post(key, new):
-                """Grosse vague : une photo de la liste (groupée par jour) + les noms, en un seul message."""
-                to_display_lang(page)
-                days = list(dict.fromkeys(u["gkey"] for _, u in new if u.get("gkey")))
-                pngs = [snapshot(page, page.locator(f'[data-relay-day="{d}"]')) for d in days[:9]]
-                back_to_english(page)
-                label, color = UNIT_STYLE[key]
-                what = "persos retravaillés" if key == "reworks" else "nouveaux persos"
-                lines = [f"• **{u['name']}**" + (f" — {u['title']}" if u["title"] else "") for _, u in new]
-                dates = ", ".join(fr_month_date(d) for d in days)
-                embed = {
-                    "author": {"name": label},
-                    "title": f"{len(new)} {what}",
-                    "url": f"{SITE}/Units",
-                    "description": ((f"🗓️ {dates}\n\n" if dates else "") + "\n".join(lines))[:4000],
-                    "color": color,
-                    "footer": {"text": "sunagitsunedt.com"},
-                }
-                if post_one(embed, [x for x in pngs if x]):
-                    tracker.mark(key, [i for i, _ in new])
-
-            if len(new_rw) > BATCH_SIZE:  # le filtre "Reworked" est encore actif
-                batch_post("reworks", new_rw)
-                new_rw = []
-
-            # Vignettes (petite carte de la liste, comme sur le site) — vue compacte, en français
-            thumbs = {}
-            if new_rw:  # le filtre "Reworked" est encore actif
-                to_display_lang(page)
-                for _, u in new_rw:
-                    thumbs[u["uid"]] = card_thumb(page, u["uid"])
-                back_to_english(page)
-            if new_units:
-                if POST_REWORKS:  # on enlève le filtre "Reworked" pour revoir les nouveautés
-                    page.get_by_role("button", name="Reworked", exact=True).click()
-                    page.wait_for_timeout(5000)
-                to_display_lang(page)
-                for _, u in new_units:
-                    thumbs.setdefault(u["uid"], card_thumb(page, u["uid"]))
-                back_to_english(page)
-                if POST_REWORKS:  # on remet le filtre pour retrouver aussi les reworks en grandes cartes
-                    page.get_by_role("button", name="Reworked", exact=True).click()
-                    page.wait_for_timeout(5000)
-
-            # Pour les images des persos, on passe en "grandes cartes" (l'illustration complète)
-            if new_units or new_rw:
-                try:
-                    page.get_by_role("button", name="Large cards", exact=True).click()
-                    page.wait_for_timeout(4000)
-                except Exception:
-                    print("  bouton 'Large cards' introuvable : persos postés sans grande image")
-
-                def send_units(key, new):
-                    for i, u in new:
-                        png, info = unit_sheet(ctx, u) if POST_UNIT_SHEET else (None, None)
-                        if not png:  # pas de fiche : on prend la grande carte de la liste
-                            png = snapshot(page, page.locator(f'main a[href*="id={u["uid"]}"]'))
-                        embed = unit_embed(u, key)
-                        if info and info.get("power"):
-                            extra = f"\n⚡ Puissance : **{info['power']}**"
-                            if info.get("top"):
-                                extra += f" ({info['top']})"
-                            if info.get("rank"):
-                                extra += f"\n🏅 Rang global : **{info['rank']}**"
-                            embed["description"] = (embed["description"] + extra)[:4000]
-                        if not post_one(embed, png, thumbs.get(u["uid"])):
-                            break
-                        tracker.mark(key, [i])
-
-                if new_rw:
-                    send_units("reworks", new_rw)
+                # Vignettes (petite carte de la liste, comme sur le site) — vue compacte, en français
+                thumbs = {}
+                if new_rw:  # le filtre "Reworked" est encore actif
+                    to_display_lang(page)
+                    for _, u in new_rw:
+                        thumbs[u["uid"]] = card_thumb(page, u["uid"])
+                    back_to_english(page)
                 if new_units:
                     if POST_REWORKS:  # on enlève le filtre "Reworked" pour revoir les nouveautés
                         page.get_by_role("button", name="Reworked", exact=True).click()
                         page.wait_for_timeout(5000)
-                    send_units("units", new_units)
+                    to_display_lang(page)
+                    for _, u in new_units:
+                        thumbs.setdefault(u["uid"], card_thumb(page, u["uid"]))
+                    back_to_english(page)
+                    if POST_REWORKS:  # on remet le filtre pour retrouver aussi les reworks en grandes cartes
+                        page.get_by_role("button", name="Reworked", exact=True).click()
+                        page.wait_for_timeout(5000)
+
+                # Pour les images des persos, on passe en "grandes cartes" (l'illustration complète)
+                if new_units or new_rw:
+                    try:
+                        page.get_by_role("button", name="Large cards", exact=True).click()
+                        page.wait_for_timeout(4000)
+                    except Exception:
+                        print("  bouton 'Large cards' introuvable : persos postés sans grande image")
+
+                    def send_units(key, new):
+                        for i, u in new:
+                            png, info = unit_sheet(ctx, u) if POST_UNIT_SHEET else (None, None)
+                            if not png:  # pas de fiche : on prend la grande carte de la liste
+                                png = snapshot(page, page.locator(f'main a[href*="id={u["uid"]}"]'))
+                            embed = unit_embed(u, key)
+                            if info and info.get("power"):
+                                extra = f"\n⚡ Puissance : **{info['power']}**"
+                                if info.get("top"):
+                                    extra += f" ({info['top']})"
+                                if info.get("rank"):
+                                    extra += f"\n🏅 Rang global : **{info['rank']}**"
+                                embed["description"] = (embed["description"] + extra)[:4000]
+                            if not post_one(embed, png, thumbs.get(u["uid"])):
+                                break
+                            tracker.mark(key, [i])
+
+                    if new_rw:
+                        send_units("reworks", new_rw)
+                    if new_units:
+                        if POST_REWORKS:  # on enlève le filtre "Reworked" pour revoir les nouveautés
+                            page.get_by_role("button", name="Reworked", exact=True).click()
+                            page.wait_for_timeout(5000)
+                        send_units("units", new_units)
+        except Exception as ex:  # une page en panne n'empêche pas les autres de passer
+            print(f"[persos] erreur ({ex.__class__.__name__}: {ex})")
+            try:
+                back_to_english(page)
+            except Exception:
+                pass
 
         try:
             update_banner_board(ctx, page, tracker)
