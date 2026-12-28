@@ -54,7 +54,9 @@
   "7a55b648a5c72474",
   "b3697d925b6586f8",
   "350bc42b5f67afdc",
-  "cfc9e3bafd76e2ee"
+  "cfc9e3bafd76e2ee",
+  "fe0ad12c62c0fc11",
+  "243394fe41fde233"
  ],
  "events": [
   "https://sunagitsunedt.com/EventDetails?id=cup_43",
@@ -287,8 +289,18 @@
    "end": 1798959600,
    "ok": false,
    "tries": 24
+  },
+  "6b237122107b944aecb0de1d": {
+   "msg": "1587138919990960289",
+   "end": 1798700400,
+   "ok": false,
+   "tries": 0
+  },
+  "6b251454dedcb5d1e8047056": {
+   "msg": null,
+   "end": 1799650740
   }
  },
  "banners_format": 3,
- "telegram": 41673
+ "telegram": 41674
 }
