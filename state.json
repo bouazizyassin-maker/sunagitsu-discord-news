@@ -60,7 +60,8 @@
   "d21eb4473e2b2a7b",
   "9842531922dd22c7",
   "69e4fa1eaf2527c2",
-  "4bb9e223350e1c3e"
+  "4bb9e223350e1c3e",
+  "e70ca1fd78ee2b98"
  ],
  "events": [
   "https://sunagitsunedt.com/EventDetails?id=cup_43",
@@ -272,18 +273,9 @@
   "rw|69ef739298d242ca12ec2b5f|29 October 2026"
  ],
  "banners": {
-  "6b237113132ea6579fb93c58": {
-   "msg": null,
-   "end": 1798700400
-  },
   "6b2371287b4ac8df50838eab": {
    "msg": null,
    "end": 1799564400
-  },
-  "6b251450c1d6cd9a5f1e64ae": {
-   "msg": "1585651847752851617",
-   "end": 1798700400,
-   "ok": true
   },
   "6b2514512569fc1e8abb1dbd": {
    "msg": null,
@@ -292,12 +284,6 @@
   "6b23711e799c5116a4f4352d": {
    "msg": "1586715869935960227",
    "end": 1798959600,
-   "ok": false,
-   "tries": 24
-  },
-  "6b237122107b944aecb0de1d": {
-   "msg": "1587138919990960289",
-   "end": 1798700400,
    "ok": false,
    "tries": 24
   },
