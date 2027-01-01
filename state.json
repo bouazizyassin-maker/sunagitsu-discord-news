@@ -61,7 +61,19 @@
   "9842531922dd22c7",
   "69e4fa1eaf2527c2",
   "4bb9e223350e1c3e",
-  "e70ca1fd78ee2b98"
+  "e70ca1fd78ee2b98",
+  "8e97cb52f96d290c",
+  "be170751fda59e24",
+  "5a7af7026c12fe42",
+  "5ebfd9163798cb74",
+  "1f53c836b1c1d171",
+  "9341d356442d0092",
+  "4f7e313ce880fc1b",
+  "a4eeaf1d9680230a",
+  "4ee455c4146ed609",
+  "990154ef01776e82",
+  "16d9e6595639ad33",
+  "acd91a68b3dfe5a6"
  ],
  "events": [
   "https://sunagitsunedt.com/EventDetails?id=cup_43",
@@ -290,6 +302,34 @@
   "6b251454dedcb5d1e8047056": {
    "msg": null,
    "end": 1799650740
+  },
+  "6b25144f5c270abccaeae3e3": {
+   "msg": "1588551061939949658",
+   "end": 1799298000,
+   "ok": false,
+   "tries": 0
+  },
+  "6b25145285c4d55a4d9e4379": {
+   "msg": null,
+   "end": 1800601200
+  },
+  "6b2514556440e2b9e7933c09": {
+   "msg": "1588551226084298932",
+   "end": 1799391600,
+   "ok": false,
+   "tries": 0
+  },
+  "6b25145d83e53d51d6842a19": {
+   "msg": "1588551394338799616",
+   "end": 1801112340,
+   "ok": false,
+   "tries": 0
+  },
+  "6b25145eac68f23fbfae1f31": {
+   "msg": "1588551560055750822",
+   "end": 1801112340,
+   "ok": false,
+   "tries": 0
   }
  },
  "banners_format": 3,
